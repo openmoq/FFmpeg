@@ -237,6 +237,7 @@ typedef struct MOQContext {
 
     moq_endpoint_t *ep;
     moq_media_sender_t *tx;
+    int started; /* first packet is out */
 
     MOQTrack *tracks; /* one per AVStream, same index */
     int nb_tracks;
@@ -1155,6 +1156,18 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
     return ret;
 }
 
+/* Interleave only until the first packet is out, then send each as written. */
+static int moq_interleave_packet(AVFormatContext *s, AVPacket *pkt,
+                                 int flush, int has_packet)
+{
+    MOQContext *ctx = s->priv_data;
+    int ret = ff_interleave_packet_per_dts(s, pkt, flush || ctx->started,
+                                           has_packet);
+    if (ret > 0)
+        ctx->started = 1;
+    return ret;
+}
+
 static int moq_write_trailer(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
@@ -1329,6 +1342,7 @@ const FFOutputFormat ff_moq_muxer = {
     .query_codec = moq_query_codec,
     .check_bitstream = moq_check_bitstream,
     .write_packet = moq_write_packet,
+    .interleave_packet = moq_interleave_packet,
     .write_trailer = moq_write_trailer,
     .deinit = moq_deinit,
 };

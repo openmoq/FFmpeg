@@ -3264,6 +3264,28 @@ non-negative integers. The values are passed through unchanged and are never
 inferred.
 @end table
 
+@subsection Live capture
+Streams are interleaved by timestamp only until the first packet of each
+stream has arrived. After that, each packet is sent as soon as it is written,
+so video is not held back by an audio device that delivers its samples in
+large buffers. The start of the output still waits for the first packet of
+every stream, and @option{max_interleave_delta} limits that wait, for example
+when an input stream never delivers data.
+
+@command{ffmpeg} can still hold video back before it reaches the muxer:
+@itemize
+@item
+When the camera and the microphone are separate inputs, @command{ffmpeg}
+pauses the input that is more than about 100 milliseconds ahead of the other,
+so audio that arrives in larger buffers makes the video arrive in bursts.
+Capture both from one input when the device allows it, such as
+@code{-i video=...:audio=...} with dshow, or keep the audio buffers short, for
+example with the dshow @option{audio_buffer_size} option.
+@item
+@option{-shortest} and the @code{tee} muxer interleave the streams by
+timestamp themselves.
+@end itemize
+
 @subsection Examples
 @itemize
 @item
