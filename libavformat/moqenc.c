@@ -238,6 +238,8 @@ typedef struct MOQContext {
     moq_endpoint_t *ep;
     moq_media_sender_t *tx;
     int started; /* first packet is out */
+    int64_t start_wallclock;
+    int64_t capture_offset;
 
     MOQTrack *tracks; /* one per AVStream, same index */
     int nb_tracks;
@@ -853,6 +855,10 @@ static av_cold int moq_init(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
 
+    ctx->start_wallclock = av_gettime();
+    ctx->capture_offset  = s->start_time_realtime ? s->start_time_realtime
+                                                  : AV_NOPTS_VALUE;
+
     if (!s->url || !*s->url) {
         av_log(s, AV_LOG_ERROR, "An output URL is required, "
                                 "e.g. moqt://localhost:4433/moq-relay\n");
@@ -1076,8 +1082,6 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     MOQContext *ctx = s->priv_data;
     MOQTrack *trk = &ctx->tracks[pkt->stream_index];
-    const AVProducerReferenceTime *prft;
-    size_t prft_size;
     uint8_t *nal_buf = NULL;
     uint8_t *data;
     int size;
@@ -1122,8 +1126,17 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
         size = pkt->size;
     }
 
-    prft = (const AVProducerReferenceTime *)av_packet_get_side_data(
-        pkt, AV_PKT_DATA_PRFT, &prft_size);
+    /* One wall-clock offset for all tracks keeps them in sync. */
+    if (ctx->capture_offset == AV_NOPTS_VALUE) {
+        size_t prft_size;
+        const AVProducerReferenceTime *prft = (const AVProducerReferenceTime *)
+            av_packet_get_side_data(pkt, AV_PKT_DATA_PRFT, &prft_size);
+        int64_t wallclock = ctx->start_wallclock;
+
+        if (prft && prft_size == sizeof(*prft) && prft->wallclock > 0)
+            wallclock = prft->wallclock;
+        ctx->capture_offset = wallclock - pkt->pts;
+    }
 
     /* Video groups follow GOPs; audio groups span audio_fragment_frames. */
     starts_group = key;
@@ -1145,10 +1158,7 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
         .is_sync = key,
         .starts_group = starts_group,
         .ends_group = ends_group,
-        .capture_time_us = prft && prft_size == sizeof(*prft) &&
-                                   prft->wallclock > 0
-                               ? prft->wallclock
-                               : av_gettime(),
+        .capture_time_us = ctx->capture_offset + pkt->pts,
     };
 
     ret = moq_send_object(s, trk, &obj);
