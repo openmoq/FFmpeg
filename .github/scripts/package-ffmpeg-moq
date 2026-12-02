@@ -120,7 +120,7 @@ stage="${out_dir}/${name}"
 log "Packaging ${name}..."
 rm -rf "${out_dir}"
 mkdir -p "${stage}" "${out_dir}/debug"
-cp "ffmpeg${exe}" "ffprobe${exe}" "${project_root}/COPYING.GPLv2" "${stage}/"
+cp "ffmpeg${exe}" "ffprobe${exe}" "${project_root}/COPYING.GPLv3" "${stage}/"
 [ "${platform}" != windows ] || cp -R fonts "${stage}/"
 {
     printf 'ffmpeg with the MoQ muxer (libmoq), %s %s.\n\n' "${platform}" "${arch}"
@@ -162,8 +162,9 @@ cp "ffmpeg${exe}" "ffprobe${exe}" "${project_root}/COPYING.GPLv2" "${stage}/"
     fi
     printf 'A -dirty suffix means the build came from an uncommitted tree and is\n'
     printf 'not reproducible.\n\n'
-    printf 'Built with --enable-gpl --enable-libx264: this binary is GPLv2 or later\n'
-    printf '(see COPYING.GPLv2). The sources are the revisions listed above.\n'
+    printf 'Built with --enable-gpl --enable-version3 --enable-libx264 (libmoq is\n'
+    printf 'Apache-2.0): this binary is GPLv3 or later (see COPYING.GPLv3).\n'
+    printf 'The sources are the revisions listed above.\n'
 } >"${stage}/BUILDINFO.txt"
 
 if [ "${platform}" = windows ]; then

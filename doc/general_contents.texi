@@ -234,6 +234,20 @@ period of life. See @url{https://jpegxl.info/} for more information, and see
 @url{https://github.com/libjxl/libjxl} for the library source. You can pass
 @code{--enable-libjxl} to configure in order enable the libjxl wrapper.
 
+@section libmoq
+
+FFmpeg can make use of the libmoq library to publish live media to a
+MOQ relay. See @url{https://github.com/openmoq/moq5} for the library source.
+
+Build and install libmoq, then pass @code{--enable-libmoq} to configure to
+enable it. libmoq is under the Apache License 2.0, so @code{--enable-version3}
+is required as well. Configure finds the library through the
+@file{libmoq-service.pc} pkg-config file.
+
+libmoq has no versioned releases yet, so build it from a recent commit.
+Configure checks that libmoq provides the API this muxer needs, and stops with
+a @samp{libmoq is too old} error when it does not.
+
 @section libvpx
 
 FFmpeg can make use of the libvpx library for VP8/VP9 decoding and encoding.
@@ -670,6 +684,8 @@ library:
 @item MobiClip MOFLEX           @tab   @tab X
 @item Mobotix .mxg              @tab   @tab X
 @item Monkey's Audio            @tab   @tab X
+@item MOQ                       @tab X @tab
+    @tab Requires libmoq.
 @item Motion Pixels MVI         @tab   @tab X
 @item MOV/QuickTime/MP4         @tab X @tab X
     @tab 3GP, 3GP2, PSP, iPod variants supported
