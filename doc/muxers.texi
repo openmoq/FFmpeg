@@ -3264,6 +3264,31 @@ non-negative integers. The values are passed through unchanged and are never
 inferred.
 @end table
 
+@subsection Capture time
+With LOC packaging, each object carries a capture timestamp, so a player can
+present audio and video in sync and measure latency. The timestamp is the
+packet's presentation time plus one wall-clock offset that all tracks share.
+The offset is taken from the first of these that is available:
+@itemize
+@item
+the @option{start_time_realtime} format option, the wall-clock time in
+microseconds since the Unix epoch at which the presentation time is 0, for
+example @code{-start_time_realtime $(date +%s%6N)};
+@item
+the producer reference time of the first packet, which an encoder attaches
+when @option{-export_side_data prft} is set, for example with
+@samp{libx264}; the first packet is stamped with that time;
+@item
+the time at which the muxer started; the first packet is stamped with that
+time.
+@end itemize
+
+With CMAF packaging, each chunk instead carries a @samp{prft} box. It holds the
+packet's producer reference time when the encoder attached one, and the
+wall-clock time at which the chunk was written otherwise.
+@option{start_time_realtime} does not change it. The box is not written when
+the @code{bitexact} flag is set.
+
 @subsection Live capture
 Streams are interleaved by timestamp only until the first packet of each
 stream has arrived. After that, each packet is sent as soon as it is written,
