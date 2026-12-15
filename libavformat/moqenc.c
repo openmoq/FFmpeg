@@ -77,6 +77,14 @@
 
 #define MOQ_DRAIN_TIMEOUT_US 5000000
 
+/* Largest Group ID, the QUIC varint limit. */
+#define MOQ_GROUP_ID_MAX INT64_C(0x3FFFFFFFFFFFFFFF)
+
+enum {
+    MOQ_GROUP_ID_AUTO = -1,
+    MOQ_GROUP_ID_WALLCLOCK = -2,
+};
+
 enum {
     MOQ_PKG_LOC,
     MOQ_PKG_CMAF,
@@ -229,6 +237,8 @@ typedef struct MOQContext {
     int audio_fragment_frames;
     int audio_priority;
     int video_priority;
+    int64_t initial_group_id;
+    int end_on_exit;
 
     moq_version_t version;
 
@@ -973,6 +983,14 @@ static int moq_init(AVFormatContext *s)
     scfg.namespace_.count    = ctx->ns_count;
     scfg.publish_tracks      = 1;
     scfg.drop_without_demand = 1;
+    if (ctx->initial_group_id != MOQ_GROUP_ID_AUTO) {
+        scfg.has_initial_group_id = true;
+        scfg.initial_group_id     = ctx->initial_group_id == MOQ_GROUP_ID_WALLCLOCK
+                                    ? av_gettime() / 1000
+                                    : ctx->initial_group_id;
+        av_log(s, AV_LOG_VERBOSE, "First group ID %" PRIu64 "\n",
+               scfg.initial_group_id);
+    }
 
     res = moq_media_sender_attach(ctx->ep, &scfg, &ctx->tx);
     if (res != MOQ_OK)
@@ -1188,7 +1206,7 @@ static int moq_write_trailer(AVFormatContext *s)
             ffio_reset_dyn_buf(trk->cmaf_mux->pb);
         }
 
-        if (trk->media) {
+        if (trk->media && ctx->end_on_exit) {
             moq_result_t res = moq_media_sender_end_track(ctx->tx, trk->media);
             if (res != MOQ_OK && res != MOQ_ERR_CLOSED)
                 av_log(s, AV_LOG_WARNING, "Could not end the track: %s\n",
@@ -1196,10 +1214,16 @@ static int moq_write_trailer(AVFormatContext *s)
         }
     }
 
-    moq_result_t res = moq_media_sender_complete(ctx->tx);
-    if (res != MOQ_OK && res != MOQ_ERR_CLOSED && res != MOQ_ERR_WRONG_STATE)
-        av_log(s, AV_LOG_WARNING, "Could not complete the broadcast: %s\n",
-               moq_strerror(res));
+    moq_result_t res = MOQ_OK;
+    if (ctx->end_on_exit) {
+        res = moq_media_sender_complete(ctx->tx);
+        if (res != MOQ_OK && res != MOQ_ERR_CLOSED && res != MOQ_ERR_WRONG_STATE)
+            av_log(s, AV_LOG_WARNING, "Could not complete the broadcast: %s\n",
+                   moq_strerror(res));
+    } else {
+        av_log(s, AV_LOG_VERBOSE, "Leaving the tracks open: no END_OF_TRACK "
+                                  "or PUBLISH_DONE is sent\n");
+    }
 
     if (ctx->ep) {
         res = moq_endpoint_drain(ctx->ep, MOQ_DRAIN_TIMEOUT_US);
@@ -1261,6 +1285,10 @@ static const AVOption options[] = {
         { "auto", "one second of audio per group", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "fragment_frames" },
     { "moq_audio_priority", "MoQT publisher priority of audio tracks, 0 is sent first", OFFSET(audio_priority), AV_OPT_TYPE_INT, { .i64 = 64 }, 0, 255, ENC },
     { "moq_video_priority", "MoQT publisher priority of video tracks, 0 is sent first", OFFSET(video_priority), AV_OPT_TYPE_INT, { .i64 = 128 }, 0, 255, ENC },
+    { "moq_initial_group_id", "First group ID of every track; a restarted publisher must start above the groups it already sent", OFFSET(initial_group_id), AV_OPT_TYPE_INT64, { .i64 = MOQ_GROUP_ID_AUTO }, MOQ_GROUP_ID_WALLCLOCK, MOQ_GROUP_ID_MAX, ENC, .unit = "initial_group_id" },
+        { "auto", "libmoq's default: 0 on draft-16 and draft-18, the wall clock on draft-22", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_GROUP_ID_AUTO }, 0, 0, ENC, .unit = "initial_group_id" },
+        { "wallclock", "milliseconds since the Unix epoch when the muxer starts", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_GROUP_ID_WALLCLOCK }, 0, 0, ENC, .unit = "initial_group_id" },
+    { "moq_end_on_exit", "End every track when the muxer closes; disable it when the publisher will be restarted under the same namespace", OFFSET(end_on_exit), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, ENC },
     { NULL },
 };
 
