@@ -3148,6 +3148,13 @@ Each video keyframe starts a new MOQ group. Audio is sent one frame per MOQ
 object, and the number of frames per group is set by
 @option{moq_audio_fragment_frames}.
 
+A viewer who joins late starts decoding at the first keyframe of a group, so
+every video keyframe must be one that decoding can start from: an IDR picture,
+or an AV1 key frame. Encode with a closed GOP and without intra refresh, for
+example with @code{-flags +cgop -g 50}. Stream-copied input must already use
+closed GOPs. Open GOP input, the default of @samp{libx265}, and intra refresh
+input are published, but late joiners cannot start decoding them.
+
 The supported codecs are H.264, HEVC and AV1 for video, and AAC and Opus for
 audio. The decoder configuration of a stream can be given as extradata or in
 band in its first packet. Each stream also needs a bitrate for the catalog,
