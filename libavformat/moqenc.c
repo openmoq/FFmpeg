@@ -1,5 +1,5 @@
 /*
- * MoQ (Media over QUIC) muxer
+ * MOQ muxer
  * Copyright (c) 2026 The FFmpeg Project
  *
  * This file is part of FFmpeg.
@@ -21,7 +21,7 @@
 
 /**
  * @file
- * Publishes video and/or audio streams to a MoQ relay via libmoq.
+ * Publishes video and/or audio streams to a MOQ relay via libmoq.
  *
  * The transport is owned by libmoq (AVFMT_NOFILE): the output URL is handed to
  * moq_endpoint_connect() verbatim, which understands moqt:// and https://.
@@ -68,7 +68,7 @@
 #define MOQ_AUDIO_FRAGMENT_FRAMES_MAX 1024
 
 #define MOQ_CMAF_MOVFLAGS                                                      \
-    "+cmaf+frag_custom+empty_moov+default_base_moof+skip_trailer"
+    "+cmaf+frag_custom+empty_moov+default_base_moof+skip_trailer+frag_discont"
 
 #define MOQ_CONNECT_TIMEOUT_US 5000000
 
@@ -204,13 +204,11 @@ typedef struct MOQTrack {
     AVFormatContext *cmaf_mux;
     AVRational src_tb; /* before rescaling to microseconds */
 
-    /* First dts; per track, as movenc rebases each track anyway. */
-    int64_t ts_offset;
     AVRational frame_rate; /* 0/0 if unknown; video only */
     uint32_t cmaf_timescale; /* as declared by the init segment */
     uint64_t bitrate; /* max bitrate for the catalog; resolved at init */
     int no_duration_warned;
-
+    uint64_t dropped_objects; /* objects the sender refused (MOQ_ERR_WOULD_BLOCK) */
 
     int fragment_frames;
     int sent_frames;
@@ -229,6 +227,7 @@ typedef struct MOQContext {
     int audio_fragment_frames;
     int audio_priority;
     int video_priority;
+    int64_t drain_timeout; /* microseconds */
 
     moq_version_t version;
 
@@ -238,6 +237,9 @@ typedef struct MOQContext {
 
     moq_endpoint_t *ep;
     moq_media_sender_t *tx;
+    int started; /* first packet is out */
+    int64_t start_wallclock;
+    int64_t capture_offset;
 
     MOQTrack *tracks; /* one per AVStream, same index */
     int nb_tracks;
@@ -252,7 +254,8 @@ typedef struct MOQObject {
     int64_t capture_time_us;
 } MOQObject;
 
-static av_always_inline int moq_is_cmaf(const MOQContext *ctx) {
+static av_always_inline int moq_is_cmaf(const MOQContext *ctx)
+{
     return ctx->packaging == MOQ_PKG_CMAF;
 }
 
@@ -394,6 +397,8 @@ static void moq_close_fragmenter(MOQTrack *trk)
 static int moq_open_fragmenter(AVFormatContext *s, MOQTrack *trk,
                                uint8_t **init, size_t *init_len) {
     AVStream *stream = trk->stream;
+    const AVDictionaryEntry *lang = av_dict_get(stream->metadata, "language",
+                                                NULL, 0);
     AVDictionary *opts = NULL;
     AVFormatContext *c;
     AVStream *cst;
@@ -414,6 +419,10 @@ static int moq_open_fragmenter(AVFormatContext *s, MOQTrack *trk,
 
     cst->codecpar->codec_tag = trk->desc->sample_entry;
     cst->time_base = trk->src_tb;
+
+    if (lang && *lang->value &&
+        (ret = av_dict_set(&cst->metadata, "language", lang->value, 0)) < 0)
+        return ret;
 
     if ((ret = avio_open_dyn_buf(&c->pb)) < 0)
         return ret;
@@ -453,8 +462,6 @@ static int moq_open_fragmenter(AVFormatContext *s, MOQTrack *trk,
  /* Hand one packet to the fragmenter and cut a chunk (one complete moof+mdat pair). */
 static int moq_fragment(AVFormatContext *s, MOQTrack *trk, AVPacket *pkt,
                         uint8_t **out, int *out_len) {
-    int64_t pts = pkt->pts;
-    int64_t dts = pkt->dts;
     int64_t duration = pkt->duration;
     int ret;
 
@@ -470,19 +477,7 @@ static int moq_fragment(AVFormatContext *s, MOQTrack *trk, AVPacket *pkt,
         }
     }
 
-    if (trk->ts_offset == AV_NOPTS_VALUE) {
-        trk->ts_offset = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
-        if (trk->ts_offset == AV_NOPTS_VALUE)
-            trk->ts_offset = 0;
-    }
-    if (pkt->pts != AV_NOPTS_VALUE)
-        pkt->pts -= trk->ts_offset;
-    if (pkt->dts != AV_NOPTS_VALUE)
-        pkt->dts -= trk->ts_offset;
-
     ret = ff_write_chained(trk->cmaf_mux, 0, pkt, s, 0);
-    pkt->pts = pts;
-    pkt->dts = dts;
     pkt->duration = duration;
     if (ret < 0) {
         av_log(s, AV_LOG_ERROR, "CMAF fragmenter rejected a packet: %s\n",
@@ -699,7 +694,8 @@ static int moq_add_track(AVFormatContext *s, MOQTrack *trk,
     return 0;
 }
 
-static int moq_create_track(AVFormatContext *s, MOQTrack *trk) {
+static int moq_create_track(AVFormatContext *s, MOQTrack *trk)
+{
     const AVCodecParameters *codecpar = trk->stream->codecpar;
     uint8_t *decoder_config = NULL, *init_segment = NULL;
     size_t decoder_config_len = 0, init_data_len = 0;
@@ -855,9 +851,13 @@ static int moq_query_codec(enum AVCodecID id, int std_compliance)
     return moq_find_codec(id) != NULL;
 }
 
-static int moq_init(AVFormatContext *s)
+static av_cold int moq_init(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
+
+    ctx->start_wallclock = av_gettime();
+    ctx->capture_offset  = s->start_time_realtime ? s->start_time_realtime
+                                                  : AV_NOPTS_VALUE;
 
     if (!s->url || !*s->url) {
         av_log(s, AV_LOG_ERROR, "An output URL is required, "
@@ -914,7 +914,6 @@ static int moq_init(AVFormatContext *s)
         }
 
         trk->src_tb = s->streams[i]->time_base;
-        trk->ts_offset = AV_NOPTS_VALUE;
         trk->fragment_frames = ctx->audio_fragment_frames;
 
         ret = moq_resolve_bitrate(s, trk);
@@ -1007,12 +1006,13 @@ static uint64_t moq_timestamp(int64_t ts)
 }
 
 static int moq_send_object(AVFormatContext *s, MOQTrack *trk,
-                           const MOQObject *moqObj) {
+                           const MOQObject *moq_obj)
+{
     MOQContext *ctx = s->priv_data;
 
     moq_rcbuf_t *payload = NULL;
-    moq_result_t res = moq_rcbuf_create(moq_alloc_default(), moqObj->data,
-                                        moqObj->size, &payload);
+    moq_result_t res = moq_rcbuf_create(moq_alloc_default(), moq_obj->data,
+                                        moq_obj->size, &payload);
     /* Payload was copied, so the mp4 buffer can be reused. */
     if (trk->cmaf_mux)
         ffio_reset_dyn_buf(trk->cmaf_mux->pb);
@@ -1024,15 +1024,15 @@ static int moq_send_object(AVFormatContext *s, MOQTrack *trk,
     obj.struct_size = sizeof(obj);
     obj.payload = payload;
     obj.properties = NULL;
-    obj.is_sync = moqObj->is_sync;
-    obj.starts_group = moqObj->starts_group;
-    obj.ends_group = moqObj->ends_group;
-    obj.presentation_time_us = moq_timestamp(moqObj->pts);
-    obj.decode_time_us = moq_timestamp(moqObj->dts);
+    obj.is_sync = moq_obj->is_sync;
+    obj.starts_group = moq_obj->starts_group;
+    obj.ends_group = moq_obj->ends_group;
+    obj.presentation_time_us = moq_timestamp(moq_obj->pts);
+    obj.decode_time_us = moq_timestamp(moq_obj->dts);
     obj.has_capture_time = 1;
-    obj.capture_time_us = moq_timestamp(moqObj->capture_time_us);
+    obj.capture_time_us = moq_timestamp(moq_obj->capture_time_us);
 
-    if (moq_is_cmaf(ctx) && moqObj->starts_group) {
+    if (moq_is_cmaf(ctx) && moq_obj->starts_group) {
         obj.has_sap_type = 1;
         obj.sap_type =
             trk->stream->codecpar->video_delay > 0 ? MOQ_SAP_TYPE_2 : MOQ_SAP_TYPE_1;
@@ -1047,6 +1047,12 @@ static int moq_send_object(AVFormatContext *s, MOQTrack *trk,
 
     switch (res) {
     case MOQ_ERR_WOULD_BLOCK:
+        /* The live sender drops rather than block the encoder; count it so
+         * the loss is reported instead of silent. */
+        if (!trk->dropped_objects)
+            av_log(s, AV_LOG_WARNING, "Send queue full: dropping objects of "
+                   "track '%s'; a total is reported at the end\n", trk->name);
+        trk->dropped_objects++;
         return 0;
     case MOQ_ERR_CLOSED:
         av_log(s, AV_LOG_ERROR, "Relay closed the session (code 0x%" PRIx64 ")\n",
@@ -1076,8 +1082,6 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     MOQContext *ctx = s->priv_data;
     MOQTrack *trk = &ctx->tracks[pkt->stream_index];
-    const AVProducerReferenceTime *prft;
-    size_t prft_size;
     uint8_t *nal_buf = NULL;
     uint8_t *data;
     int size;
@@ -1122,8 +1126,17 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
         size = pkt->size;
     }
 
-    prft = (const AVProducerReferenceTime *)av_packet_get_side_data(
-        pkt, AV_PKT_DATA_PRFT, &prft_size);
+    /* One wall-clock offset for all tracks keeps them in sync. */
+    if (ctx->capture_offset == AV_NOPTS_VALUE) {
+        size_t prft_size;
+        const AVProducerReferenceTime *prft = (const AVProducerReferenceTime *)
+            av_packet_get_side_data(pkt, AV_PKT_DATA_PRFT, &prft_size);
+        int64_t wallclock = ctx->start_wallclock;
+
+        if (prft && prft_size == sizeof(*prft) && prft->wallclock > 0)
+            wallclock = prft->wallclock;
+        ctx->capture_offset = wallclock - pkt->pts;
+    }
 
     /* Video groups follow GOPs; audio groups span audio_fragment_frames. */
     starts_group = key;
@@ -1145,10 +1158,7 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
         .is_sync = key,
         .starts_group = starts_group,
         .ends_group = ends_group,
-        .capture_time_us = prft && prft_size == sizeof(*prft) &&
-                                   prft->wallclock > 0
-                               ? prft->wallclock
-                               : av_gettime(),
+        .capture_time_us = ctx->capture_offset + pkt->pts,
     };
 
     ret = moq_send_object(s, trk, &obj);
@@ -1156,9 +1166,22 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
     return ret;
 }
 
+/* Interleave only until the first packet is out, then send each as written. */
+static int moq_interleave_packet(AVFormatContext *s, AVPacket *pkt,
+                                 int flush, int has_packet)
+{
+    MOQContext *ctx = s->priv_data;
+    int ret = ff_interleave_packet_per_dts(s, pkt, flush || ctx->started,
+                                           has_packet);
+    if (ret > 0)
+        ctx->started = 1;
+    return ret;
+}
+
 static int moq_write_trailer(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
+    int ret = 0;
 
     if (!ctx->tx)
         return 0;
@@ -1166,17 +1189,26 @@ static int moq_write_trailer(AVFormatContext *s)
     for (int i = 0; i < ctx->nb_tracks; i++) {
         MOQTrack *trk = &ctx->tracks[i];
 
-        if (!trk->media)
-            av_log(s, AV_LOG_WARNING,
+        if (!trk->media) {
+            av_log(s, AV_LOG_ERROR,
                    "Stream %d was never published: it produced no decoder "
                    "configuration\n", i);
+            if (!ret)
+                ret = AVERROR(EINVAL);
+        }
 
         // safeguard against partial init data
         if (trk->cmaf_mux && trk->cmaf_mux->pb) {
             uint8_t *tail = NULL;
             int tail_len;
+            int err = av_write_trailer(trk->cmaf_mux);
 
-            av_write_trailer(trk->cmaf_mux);
+            if (err < 0) {
+                av_log(s, AV_LOG_ERROR, "Could not finish the CMAF "
+                       "fragmenter: %s\n", av_err2str(err));
+                if (!ret)
+                    ret = err;
+            }
             /* Should be empty: skip_trailer suppresses the mfra. */
             tail_len = avio_get_dyn_buf(trk->cmaf_mux->pb, &tail);
             if (tail_len > 0)
@@ -1190,32 +1222,53 @@ static int moq_write_trailer(AVFormatContext *s)
 
         if (trk->media) {
             moq_result_t res = moq_media_sender_end_track(ctx->tx, trk->media);
-            if (res != MOQ_OK && res != MOQ_ERR_CLOSED)
+            /* A full queue is not fatal: complete() still ends the track. */
+            if (res == MOQ_ERR_WOULD_BLOCK) {
                 av_log(s, AV_LOG_WARNING, "Could not end the track: %s\n",
                        moq_strerror(res));
+            } else if (res != MOQ_OK && res != MOQ_ERR_CLOSED) {
+                int err = moq_err(s, res, "Could not end the track");
+                if (!ret)
+                    ret = err;
+            }
         }
     }
 
     moq_result_t res = moq_media_sender_complete(ctx->tx);
-    if (res != MOQ_OK && res != MOQ_ERR_CLOSED && res != MOQ_ERR_WRONG_STATE)
-        av_log(s, AV_LOG_WARNING, "Could not complete the broadcast: %s\n",
-               moq_strerror(res));
-
-    if (ctx->ep) {
-        res = moq_endpoint_drain(ctx->ep, MOQ_DRAIN_TIMEOUT_US);
-        if (res == MOQ_DONE)
-            av_log(s, AV_LOG_WARNING, "Timed out after %d s flushing queued "
-                                      "data; the tail may be truncated\n",
-                   MOQ_DRAIN_TIMEOUT_US / 1000000);
-        else if (res != MOQ_OK && res != MOQ_ERR_CLOSED)
-            av_log(s, AV_LOG_VERBOSE, "Could not flush queued data: %s\n",
-                   moq_strerror(res));
+    if (res != MOQ_OK && res != MOQ_ERR_CLOSED && res != MOQ_ERR_WRONG_STATE) {
+        int err = moq_err(s, res, "Could not complete the broadcast");
+        if (!ret)
+            ret = err;
     }
 
-    return 0;
+    if (ctx->ep) {
+        res = moq_endpoint_drain(ctx->ep, ctx->drain_timeout);
+        if (res == MOQ_DONE) {
+            av_log(s, AV_LOG_ERROR, "Timed out after %" PRId64 " ms flushing "
+                                    "queued data; the tail may be truncated\n",
+                   ctx->drain_timeout / 1000);
+            if (!ret)
+                ret = AVERROR(ETIMEDOUT);
+        } else if (res == MOQ_ERR_UNSUPPORTED) {
+            av_log(s, AV_LOG_VERBOSE, "Could not flush queued data: %s\n",
+                   moq_strerror(res));
+        } else if (res != MOQ_OK && res != MOQ_ERR_CLOSED) {
+            int err = moq_err(s, res, "Could not flush queued data");
+            if (!ret)
+                ret = err;
+        }
+    }
+
+    for (int i = 0; i < ctx->nb_tracks; i++)
+        if (ctx->tracks[i].dropped_objects)
+            av_log(s, AV_LOG_WARNING, "Track '%s': the send queue refused "
+                   "%" PRIu64 " objects\n", ctx->tracks[i].name,
+                   ctx->tracks[i].dropped_objects);
+
+    return ret;
 }
 
-static void moq_deinit(AVFormatContext *s)
+static av_cold void moq_deinit(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
 
@@ -1244,38 +1297,40 @@ static void moq_deinit(AVFormatContext *s)
 #define OFFSET(x) offsetof(MOQContext, x)
 #define ENC       AV_OPT_FLAG_ENCODING_PARAM
 static const AVOption options[] = {
-    { "moq_namespace", "Namespace to announce in MoQT's serialized name form: fields joined by '-', bytes other than a-z, A-Z, 0-9 and _ as .xx (e.g. demo-live, example.2enet-live)", OFFSET(namespace_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
+    { "moq_namespace", "Namespace to announce in MOQT's serialized name form: fields joined by '-', bytes other than a-z, A-Z, 0-9 and _ as .xx (e.g. demo-live, example.2enet-live)", OFFSET(namespace_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
     { "moq_video_track", "Catalog name of the video track, when there is one video stream; several need -metadata:s:v:N moq_track=NAME", OFFSET(video_track_name), AV_OPT_TYPE_STRING, { .str = "video" }, 0, 0, ENC },
     { "moq_audio_track", "Catalog name of the audio track, when there is one audio stream; several need -metadata:s:a:N moq_track=NAME", OFFSET(audio_track_name), AV_OPT_TYPE_STRING, { .str = "audio" }, 0, 0, ENC },
     { "moq_ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
     { "moq_insecure", "Skip relay certificate verification (testing only)", OFFSET(insecure), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, ENC },
-    { "moq_draft", "MoQT draft to negotiate", OFFSET(draft), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 22, ENC, .unit = "draft" },
+    { "moq_drain_timeout", "How long the trailer waits for queued media to be sent", OFFSET(drain_timeout), AV_OPT_TYPE_DURATION, { .i64 = MOQ_DRAIN_TIMEOUT_US }, 1, INT64_MAX, ENC },
+    { "moq_draft", "MOQT draft to negotiate", OFFSET(draft), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 22, ENC, .unit = "draft" },
         { "auto", "offer every supported draft, newest first, and let the relay choose", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "draft" },
         { "16", "draft-16 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 16 }, 0, 0, ENC, .unit = "draft" },
         { "18", "draft-18 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 18 }, 0, 0, ENC, .unit = "draft" },
         { "22", "draft-22 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 22 }, 0, 0, ENC, .unit = "draft" },
-    { "moq_packaging", "How media is packaged inside MoQ objects", OFFSET(packaging), AV_OPT_TYPE_INT, { .i64 = MOQ_PKG_LOC }, MOQ_PKG_LOC, MOQ_PKG_CMAF, ENC, .unit = "packaging" },
+    { "moq_packaging", "How media is packaged inside MOQ objects", OFFSET(packaging), AV_OPT_TYPE_INT, { .i64 = MOQ_PKG_LOC }, MOQ_PKG_LOC, MOQ_PKG_CMAF, ENC, .unit = "packaging" },
         { "loc", "Low Overhead Container: the access unit, LOC properties derived from timing", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_LOC }, 0, 0, ENC, .unit = "packaging" },
         { "cmaf", "CMAF chunks: one moof+mdat fragment per object", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_CMAF }, 0, 0, ENC, .unit = "packaging" },
-    { "moq_audio_fragment_frames", "Audio frames per MoQ group, one frame per object; under CMAF the group is one CMAF fragment and each object one of its moof+mdat chunks", OFFSET(audio_fragment_frames), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, MOQ_AUDIO_FRAGMENT_FRAMES_MAX, ENC, .unit = "fragment_frames" },
+    { "moq_audio_fragment_frames", "Audio frames per MOQ group, one frame per object; under CMAF the group is one CMAF fragment and each object one of its moof+mdat chunks", OFFSET(audio_fragment_frames), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, MOQ_AUDIO_FRAGMENT_FRAMES_MAX, ENC, .unit = "fragment_frames" },
         { "auto", "one second of audio per group", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "fragment_frames" },
-    { "moq_audio_priority", "MoQT publisher priority of audio tracks, 0 is sent first", OFFSET(audio_priority), AV_OPT_TYPE_INT, { .i64 = 64 }, 0, 255, ENC },
-    { "moq_video_priority", "MoQT publisher priority of video tracks, 0 is sent first", OFFSET(video_priority), AV_OPT_TYPE_INT, { .i64 = 128 }, 0, 255, ENC },
+    { "moq_audio_priority", "MOQT publisher priority of audio tracks, 0 is sent first", OFFSET(audio_priority), AV_OPT_TYPE_INT, { .i64 = 64 }, 0, 255, ENC },
+    { "moq_video_priority", "MOQT publisher priority of video tracks, 0 is sent first", OFFSET(video_priority), AV_OPT_TYPE_INT, { .i64 = 128 }, 0, 255, ENC },
     { NULL },
 };
 
 static const AVClass moq_muxer_class = {
-    .class_name = "MoQ muxer",
+    .class_name = "MOQ muxer",
     .item_name  = av_default_item_name,
     .option     = options,
     .version    = LIBAVUTIL_VERSION_INT,
 };
 
 static int moq_check_bitstream(AVFormatContext *s, AVStream *st,
-                               const AVPacket *pkt) {
+                               const AVPacket *pkt)
+{
     if (st->codecpar->codec_id == AV_CODEC_ID_AAC && pkt->size > 2 &&
         (AV_RB16(pkt->data) & 0xfff0) == 0xfff0)
-      return ff_stream_add_bitstream_filter(st, "aac_adtstoasc", NULL);
+        return ff_stream_add_bitstream_filter(st, "aac_adtstoasc", NULL);
 
     if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
         st->codecpar->extradata_size <= 0)
@@ -1286,17 +1341,18 @@ static int moq_check_bitstream(AVFormatContext *s, AVStream *st,
 
 const FFOutputFormat ff_moq_muxer = {
     .p.name = "moq",
-    .p.long_name = NULL_IF_CONFIG_SMALL("MoQ (Media over QUIC)"),
+    .p.long_name = NULL_IF_CONFIG_SMALL("MOQ"),
     .p.video_codec = AV_CODEC_ID_H264,
     .p.audio_codec = AV_CODEC_ID_AAC,
     .p.flags = AVFMT_GLOBALHEADER | AVFMT_NOFILE | AVFMT_VARIABLE_FPS |
-               AVFMT_TS_NONSTRICT,
+               AVFMT_TS_NONSTRICT | AVFMT_EXPERIMENTAL,
     .p.priv_class = &moq_muxer_class,
     .priv_data_size = sizeof(MOQContext),
     .init = moq_init,
     .query_codec = moq_query_codec,
     .check_bitstream = moq_check_bitstream,
     .write_packet = moq_write_packet,
+    .interleave_packet = moq_interleave_packet,
     .write_trailer = moq_write_trailer,
     .deinit = moq_deinit,
 };

@@ -3132,6 +3132,209 @@ assistants.
 
 This muxer accepts a single @samp{adpcm_yamaha} audio stream.
 
+@section moq
+MOQ muxer.
+
+This muxer publishes live audio and video to a MOQ relay using the libmoq
+library. FFmpeg must be configured with @code{--enable-libmoq} and
+@code{--enable-version3} to use it.
+
+Each input stream is published as one track. The tracks are listed in a MOQT
+Streaming Format (MSF) catalog, which libmoq publishes alongside the media. The
+catalog holds the codec string, bitrate and initialization data of each track,
+and its language, label, alternate group and render group when they are set.
+
+Each video keyframe starts a new MOQ group. Audio is sent one frame per MOQ
+object, and the number of frames per group is set by
+@option{moq_audio_fragment_frames}.
+
+The supported codecs are H.264, HEVC and AV1 for video, and AAC and Opus for
+audio. The decoder configuration of a stream can be given as extradata or in
+band in its first packet. Each stream also needs a bitrate for the catalog,
+which is taken from the encoder's maximum bitrate or, if that is not set, from
+the stream bitrate.
+
+The output URL selects the relay and the transport: use
+@samp{moqt://host:port} for raw QUIC, or @samp{https://host:port/path} for
+WebTransport. The URL path is sent to the relay only over WebTransport.
+
+@subsection Options
+
+This muxer supports the following options:
+
+@table @option
+@item moq_namespace @var{string}
+Set the namespace to announce. This option is required.
+
+The namespace is written in MOQT's serialized name form, as defined in section
+8.8 (Representing Namespace and Track Names) of
+@url{https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-22#section-8.8}.
+Fields are separated by @samp{-}, so @samp{demo-live} announces the two fields
+@samp{demo} and @samp{live}. Within a field, the characters @samp{a}-@samp{z},
+@samp{A}-@samp{Z}, @samp{0}-@samp{9} and @samp{_} are written as themselves,
+and any other byte is written as @samp{.} followed by its value in two
+lowercase hex digits. For example, @samp{example.2enet-live} announces
+@samp{example.net} and @samp{live}, and a @samp{-} inside a field is written
+as @samp{.2d}. Empty fields are skipped, and at most 32 fields are allowed.
+
+Only the canonical form is accepted. A @samp{.} that is not followed by two
+lowercase hex digits, an escaped character that has a literal form (such as
+@samp{.61} for @samp{a}), or an unescaped byte outside the literal set is
+rejected with an error that names the correct spelling.
+
+The muxer waits up to 5 seconds for the relay to accept the namespace before
+sending any media, and fails if the namespace is not accepted in time.
+
+@item moq_packaging @var{packaging}
+Set how media is packaged inside MOQ objects. Default value is @samp{loc}.
+Accepts the following values:
+@table @samp
+@item loc
+Low Overhead Container (LOC): each object holds one access unit.
+@item cmaf
+Common Media Application Format (CMAF): each object holds one
+@samp{moof}+@samp{mdat} fragment with one frame, and the catalog carries the
+initialization segment. Video timestamps use the declared frame rate as their
+timescale, so the input must have a constant frame rate that matches it. Use
+@option{-r} or @option{-fps_mode cfr} if it does not.
+@end table
+
+@item moq_video_track @var{string}
+@itemx moq_audio_track @var{string}
+Set the catalog track name of the video or audio stream, when there is only
+one stream of that type. Default values are @samp{video} and @samp{audio}.
+When there are several streams of a type, name each one with the
+@samp{moq_track} stream metadata instead.
+
+@item moq_audio_fragment_frames @var{integer}
+Set the number of audio frames per MOQ group. @samp{auto} or @code{0} groups
+about one second of audio. Default value is @samp{auto}.
+
+@item moq_draft @var{draft}
+Set the MOQT draft to negotiate. Default value is @samp{auto}. Accepts the
+following values:
+@table @samp
+@item auto
+Offer every draft supported by libmoq, newest first, and let the relay choose.
+@item 16
+@itemx 18
+@itemx 22
+Offer only that draft. The connection fails if the relay does not support it.
+@end table
+
+@item moq_ca_file @var{path}
+Set the CA bundle used to verify the relay certificate.
+
+@item moq_insecure @var{boolean}
+Skip verification of the relay certificate. Only enable this for local testing
+with a self-signed certificate. By default this option is set to
+@code{false}.
+
+@item moq_drain_timeout @var{duration}
+Set how long to wait at the end for queued media to be sent. If the media is
+not sent in time, the output fails with an error. Default value is 5 seconds.
+
+@item moq_audio_priority @var{integer}
+@itemx moq_video_priority @var{integer}
+Set the MOQT publisher priority of the audio or video tracks, from 0 to 255.
+Lower values are sent first. Default values are 64 for audio and 128 for
+video, so audio is sent ahead of video when both compete for the connection.
+@end table
+
+@var{duration} must be a time duration specification,
+see @ref{time duration syntax,,the Time duration section in the ffmpeg-utils(1) manual,ffmpeg-utils}.
+
+@subsection Stream metadata
+The following per-stream metadata keys, set with
+@option{-metadata:s:@var{spec}}, control the catalog entry of each stream:
+@table @samp
+@item moq_track
+Set the catalog track name. This is required when there is more than one
+stream of a type, and names must be unique.
+@item language
+Set the catalog @samp{lang} field. With CMAF packaging, the language is also
+written to the initialization segment.
+@item moq_label
+Set the catalog @samp{label} field, a human-readable name used for track
+selection.
+@item moq_alt_group
+@itemx moq_render_group
+Set the catalog @samp{altGroup} and @samp{renderGroup} fields, as
+non-negative integers. The values are passed through unchanged and are never
+inferred.
+@end table
+
+@subsection Capture time
+With LOC packaging, each object carries a capture timestamp, so a player can
+present audio and video in sync and measure latency. The timestamp is the
+packet's presentation time plus one wall-clock offset that all tracks share.
+The offset is taken from the first of these that is available:
+@itemize
+@item
+the @option{start_time_realtime} format option, the wall-clock time in
+microseconds since the Unix epoch at which the presentation time is 0, for
+example @code{-start_time_realtime $(date +%s%6N)};
+@item
+the producer reference time of the first packet, which an encoder attaches
+when @option{-export_side_data prft} is set, for example with
+@samp{libx264}; the first packet is stamped with that time;
+@item
+the time at which the muxer started; the first packet is stamped with that
+time.
+@end itemize
+
+With CMAF packaging, each chunk instead carries a @samp{prft} box. It holds the
+packet's producer reference time when the encoder attached one, and the
+wall-clock time at which the chunk was written otherwise.
+@option{start_time_realtime} does not change it. The box is not written when
+the @code{bitexact} flag is set.
+
+@subsection Live capture
+Streams are interleaved by timestamp only until the first packet of each
+stream has arrived. After that, each packet is sent as soon as it is written,
+so video is not held back by an audio device that delivers its samples in
+large buffers. The start of the output still waits for the first packet of
+every stream, and @option{max_interleave_delta} limits that wait, for example
+when an input stream never delivers data.
+
+@command{ffmpeg} can still hold video back before it reaches the muxer:
+@itemize
+@item
+When the camera and the microphone are separate inputs, @command{ffmpeg}
+pauses the input that is more than about 100 milliseconds ahead of the other,
+so audio that arrives in larger buffers makes the video arrive in bursts.
+Capture both from one input when the device allows it, such as
+@code{-i video=...:audio=...} with dshow, or keep the audio buffers short, for
+example with the dshow @option{audio_buffer_size} option.
+@item
+@option{-shortest} and the @code{tee} muxer interleave the streams by
+timestamp themselves.
+@end itemize
+
+@subsection Examples
+@itemize
+@item
+Use @command{ffmpeg} to publish a camera encode with LOC packaging:
+@example
+ffmpeg -re -i INPUT -c:v libx264 -g 30 -maxrate:v 3M -bufsize:v 6M \
+       -c:a aac -b:a 128k -f moq -moq_namespace demo-live \
+       moqt://relay.example.com:4433
+@end example
+
+@item
+Use @command{ffmpeg} to publish two video renditions as alternates, with CMAF
+packaging:
+@example
+ffmpeg -re -i INPUT -map 0:v -map 0:v -map 0:a \
+       -c:v libx264 -g 30 -s:v:0 1280x720 -maxrate:v:0 3M -bufsize:v:0 6M \
+       -s:v:1 640x360 -maxrate:v:1 1M -bufsize:v:1 2M -c:a aac -b:a 128k \
+       -metadata:s:v:0 moq_track=hd -metadata:s:v:1 moq_track=sd \
+       -metadata:s:v:0 moq_alt_group=1 -metadata:s:v:1 moq_alt_group=1 \
+       -f moq -moq_packaging cmaf -moq_namespace demo-live \
+       moqt://relay.example.com:4433
+@end example
+@end itemize
+
 @section mp3
 
 The MP3 muxer writes a raw MP3 stream with the following optional features:
