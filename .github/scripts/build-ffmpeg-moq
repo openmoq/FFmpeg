@@ -32,6 +32,8 @@ configure_args=(
     --disable-autodetect
     --pkg-config-flags=--static
     --enable-gpl
+    # libmoq is Apache-2.0, which only GPLv3 accepts.
+    --enable-version3
     --enable-libx264
     --enable-libmoq
     --enable-zlib
