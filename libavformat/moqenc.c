@@ -1048,10 +1048,11 @@ static int moq_send_object(AVFormatContext *s, MOQTrack *trk,
     obj.has_capture_time = 1;
     obj.capture_time_us = moq_timestamp(moq_obj->capture_time_us);
 
+    /* Video groups start at closed-GOP IDR pictures and audio groups at any
+     * frame, both SAP type 1. */
     if (moq_is_cmaf(ctx) && moq_obj->starts_group) {
         obj.has_sap_type = 1;
-        obj.sap_type =
-            trk->stream->codecpar->video_delay > 0 ? MOQ_SAP_TYPE_2 : MOQ_SAP_TYPE_1;
+        obj.sap_type = MOQ_SAP_TYPE_1;
     }
 
     res = moq_media_sender_write(ctx->tx, trk->media, &obj);
