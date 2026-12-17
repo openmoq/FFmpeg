@@ -37,6 +37,7 @@ HEADERS = adler32.h                                                     \
           file.h                                                        \
           film_grain_params.h                                           \
           frame.h                                                       \
+          gain_map.h                                                    \
           hash.h                                                        \
           hdr_dynamic_metadata.h                                        \
           hdr_dynamic_vivid_metadata.h                                  \
@@ -146,6 +147,7 @@ OBJS = adler32.o                                                        \
        film_grain_params.o                                              \
        fixed_dsp.o                                                      \
        frame.o                                                          \
+       gain_map.o                                                       \
        hash.o                                                           \
        hdr_dynamic_metadata.o                                           \
        hdr_dynamic_vivid_metadata.o                                     \
@@ -226,11 +228,12 @@ OBJS-$(!CONFIG_VULKAN)                  += hwcontext_stub.o
 OBJS += $(COMPAT_OBJS:%=../compat/%)
 
 # Object files to satisfy dependencies of other libraries for static builds
+STLIBOBJS-$(CONFIG_AVFILTER)            += framepool.o
 STLIBOBJS-$(CONFIG_EXR_DECODER)         += half2float.o float2half.o
 STLIBOBJS-$(CONFIG_EXR_ENCODER)         += float2half.o
 STLIBOBJS-$(CONFIG_PHM_DECODER)         += half2float.o
 STLIBOBJS-$(CONFIG_PHM_ENCODER)         += float2half.o
-STLIBOBJS-$(CONFIG_SWSCALE)             += half2float.o
+STLIBOBJS-$(CONFIG_SWSCALE)             += framepool.o half2float.o
 
 # Windows resource file
 SHLIBOBJS-$(HAVE_GNU_WINDRES)           += avutilres.o
@@ -285,11 +288,13 @@ TESTPROGS = adler32                                                     \
             file                                                        \
             fifo                                                        \
             film_grain_params                                           \
+            frame                                                       \
             hash                                                        \
             hdr_dynamic_metadata                                        \
             hdr_dynamic_vivid_metadata                                  \
             hmac                                                        \
             hwdevice                                                    \
+            iamf                                                        \
             integer                                                     \
             imgutils                                                    \
             lfg                                                         \

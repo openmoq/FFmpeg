@@ -377,6 +377,11 @@ static int config_output(AVFilterLink *outlink)
     if (!strcmp(ctx->filter->name, "thistogram"))
         s->thistogram = 1;
 
+    s->odesc = av_pix_fmt_desc_get(outlink->format);
+    s->dncomp = s->odesc->nb_components;
+    if (s->thistogram || !s->display_mode)
+        s->ncomp = FFMIN(s->ncomp, s->dncomp);
+
     for (i = 0; i < s->ncomp; i++) {
         if ((1 << i) & s->components)
             ncomp++;
@@ -392,8 +397,6 @@ static int config_output(AVFilterLink *outlink)
         outlink->h = (s->level_height + s->scale_height) * FFMAX(ncomp * (s->display_mode == 2), 1);
     }
 
-    s->odesc = av_pix_fmt_desc_get(outlink->format);
-    s->dncomp = s->odesc->nb_components;
     outlink->sample_aspect_ratio = (AVRational){1,1};
 
     return 0;
@@ -406,6 +409,19 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     AVFilterLink *outlink = ctx->outputs[0];
     AVFrame *out = s->out;
     int i, j, k, l, m;
+
+    if (s->thistogram && out) {
+        int ret;
+
+        // the history frame gets the properties of each input frame
+        av_frame_side_data_free(&out->side_data, &out->nb_side_data);
+        ret = ff_inlink_make_frame_writable(outlink, &s->out);
+        if (ret < 0) {
+            av_frame_free(&in);
+            return ret;
+        }
+        out = s->out;
+    }
 
     if (!s->thistogram || !out) {
         out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
@@ -444,7 +460,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         const int width = s->planewidth[p];
         const int mid = s->mid;
         double max_hval_log;
-        unsigned max_hval = 0;
+        unsigned max_hval = 1;
         int starty, startx;
 
         if (!((1 << k) & s->components))

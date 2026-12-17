@@ -166,9 +166,7 @@ static int mux_fixup_ts(Muxer *mux, MuxStream *ms, AVPacket *pkt)
             av_log(ost, AV_LOG_WARNING, "Invalid DTS: %"PRId64" PTS: %"PRId64", replacing by guess\n",
                    pkt->dts, pkt->pts);
             pkt->pts =
-            pkt->dts = pkt->pts + pkt->dts + ms->last_mux_dts + 1
-                     - FFMIN3(pkt->pts, pkt->dts, ms->last_mux_dts + 1)
-                     - FFMAX3(pkt->pts, pkt->dts, ms->last_mux_dts + 1);
+            pkt->dts = av_clip64(ms->last_mux_dts, pkt->pts - 1, pkt->dts - 1) + 1;
         }
         if ((ost->type == AVMEDIA_TYPE_AUDIO || ost->type == AVMEDIA_TYPE_VIDEO || ost->type == AVMEDIA_TYPE_SUBTITLE) &&
             pkt->dts != AV_NOPTS_VALUE &&
@@ -672,6 +670,12 @@ int of_stream_init(OutputFile *of, OutputStream *ost,
         ost->st->duration = av_rescale_q(ms->stream_duration, ms->stream_duration_tb,
                                          ost->st->time_base);
     }
+
+    /* Bitstream filters can change packet timing. A finer output time base
+     * can hide the loss of precision at an earlier stage. */
+    if (mux->have_sq_enc && ms->sq_idx_mux >= 0 && !ms->bsf_ctx && enc_ctx &&
+        ost->type == AVMEDIA_TYPE_AUDIO && !enc_ctx->frame_size)
+        sq_cut_upstream(mux->sq_mux, ms->sq_idx_mux, enc_ctx->sample_rate);
 
     if (ms->sch_idx >= 0)
         return sch_mux_stream_ready(mux->sch, of->index, ms->sch_idx);

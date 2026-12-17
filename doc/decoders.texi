@@ -81,6 +81,21 @@ the corresponding elements of @option{view_ids_available}, i.e.
 Same validity restrictions as for @option{view_ids_available} apply to
 this option.
 
+@item tile_interleave
+Decode pictures split into tile columns in CTB row order rather than in tile
+scan order, so that frame threading keeps overlapping. With the tile scan the
+lower CTB rows are published only once the last tile column has been decoded,
+which stalls the frames waiting for them. Only the order in which the CTBs are
+decoded changes, the output is the same.
+
+The default of -1 takes this order for eligible pictures when frame threading is
+in use, 0 disables it, and 1 takes it for eligible pictures even without frame
+threading. A picture is eligible when it has two or more tile columns, does not
+use entropy coding synchronization and packs its tiles into slices in a layout
+the traversal supports. Every other picture is decoded in tile scan order as
+before. With slice threading, a picture whose tiles are all carried in one
+slice is still decoded tile-parallel, whatever this option is set to.
+
 @end table
 
 @section rawvideo
@@ -317,6 +332,27 @@ Loud sounds are fully compressed.  Soft sounds are enhanced.
 
 @end table
 
+@section dca
+
+DCA (DTS Coherent Acoustics) audio decoder, including the DTS-HD extensions.
+
+@subsection DCA Decoder Options
+
+@table @option
+
+@item -downmix @var{channel_layout}
+Request a smaller channel layout from the decoder: @samp{stereo},
+@samp{5.0(side)}, @samp{5.1(side)} or @samp{7.1}.
+
+A DTS:X stream in the standard presentation decodes to 7.1.4 by default. Its
+four height channels are carried in an extension at the end of each lossless
+(XLL) frame, and the encoder also folds them into the 7.1 bed, so the decoder
+removes them from the bed when it outputs them. Requesting @samp{7.1} outputs
+the bed as coded instead, with the heights folded in, and so does every
+smaller layout. A @samp{7.1} request has no effect on other streams.
+
+@end table
+
 @section flac
 
 FLAC audio decoder.
@@ -425,6 +461,50 @@ PCM DVD-Audio decoder.
 Decodes the LPCM variant stored in DVD-Audio AOB files. Unlike DVD-Video
 LPCM it supports sample rates up to 192 kHz and allows splitting the
 channels into two groups with different quantization.
+
+@section s302m
+
+SMPTE ST 302 decoder.
+
+SMPTE ST 302 is a method for storing AES3 data format within an MPEG Transport
+Stream. AES3 streams can contain LPCM streams of 2, 4, 6 or 8 channels with a
+bit depth of 16, 20 or 24-bits at a sample rate of 48 kHz.
+They can also contain non-PCM codec streams such as AC-3 or Dolby-E.
+
+Decoding non-PCM streams directly requires that the necessary stream decoder be
+present in the build. At present, only Dolby-E decoding is supported.
+The decoded sample format, sample rate and channel layout must remain constant.
+It also requires that the carrier stream not contain a mix of other signals like
+LPCM or pauses alongside the non-PCM data. Finally, each non-PCM packet must be
+fully contained within its parent S302M packet.
+
+@subsection Options
+
+The following options are supported by the s302m decoder.
+
+@table @option
+@item non_pcm_mode @var{mode}
+Specify how to process non-PCM streams
+
+@table @samp
+@item copy
+Treat data as if it were LPCM.
+@item drop
+Discard the stream.
+@item decode_copy
+Decode if possible else treat the same as @code{copy}.
+@item decode_drop
+Decode if possible else treat the same as @code{drop}.
+@end table
+
+The default value is @code{decode_drop}. This option does not affect the processing of
+LPCM streams.
+
+@item non_pcm_options @var{options}
+Set options for non-PCM decoder using a list of key=value pairs separated by ":".
+Consult the docs for the non-PCM decoder for its options.
+
+@end table
 
 @c man end AUDIO DECODERS
 
@@ -618,6 +698,60 @@ Embed ARIB subtitle in transcoded video:
 @example
 ffmpeg -sub_type bitmap -i src.m2t -filter_complex "[0:v][0:s]overlay" -vcodec h264 dest.mp4
 @end example
+
+@section cc_dec
+
+CEA-608 closed caption decoder (@code{cc_dec}). It decodes the line 21 captions
+carried in ATSC A/53 @code{cc_data} (for example the @code{+subcc} stream of
+the @code{movie} source, or the output of the SCC demuxer) into ASS events: one
+event for each caption row, placed with @code{\pos}. Flashing, background and
+foreground attributes are mapped to ASS override tags.
+
+Each of the two fields carries two data channels. A caption is decoded when it
+is addressed to the selected field and data channel (CC1 and CC3 are channel 1
+of the first and second field, CC2 and CC4 channel 2).
+
+When 45 consecutive pairs of the selected field carry no valid data (a parity
+error, or the field's @code{cc_valid} cleared), the display is erased and stays
+off until 15 consecutive valid pairs have been received (CTA-608-E C.21). A
+packet is read as one @code{cc_data} structure, so where several were joined
+into one, a loss of data signalled in a later one is not detected.
+
+In the default mode a roll-up row is one event, from its first character to the
+next change. Use @option{real_time} to follow the text as it is typed.
+
+@subsection Options
+
+@table @option
+@item real_time
+Emit the captions as they are decoded instead of when they are complete, for
+display with a minimum delay. Default is @code{false}.
+
+@item real_time_latency_msec
+Minimum time between two periodic real-time updates, in milliseconds, while
+text is being typed or rolled. A command that changes the whole display (end of
+caption, erase display) is shown at once, and so is the update still waiting at
+the end of the stream. The range is 0 to 500. Default is @code{200}.
+
+@item data_field
+Select the field to decode: @code{first}, @code{second}, or @code{auto} (the
+default) to pick the field of the first @code{cc_data} triplet that appears. A
+stream that sends the two fields alternately may start with the second one:
+select the field explicitly in that case.
+
+@item data_channel
+Select the data channel of the field to decode, 1 (CC1 or CC3, the default) or
+2 (CC2 or CC4). Data addressed to the other channel is ignored, so a stream
+that only carries CC2 or CC4 needs this option.
+
+The @code{subtitles} filter opens its own decoder with the default options, so
+it cannot burn in such a stream directly. Decode it to a subtitle file first and
+burn that in:
+@example
+ffmpeg -data_channel 2 -i in.scc out.ass
+ffmpeg -i video.mp4 -vf subtitles=out.ass out.mp4
+@end example
+@end table
 
 @section dvbsub
 

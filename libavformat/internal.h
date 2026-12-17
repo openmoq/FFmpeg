@@ -23,6 +23,8 @@
 
 #include <stdint.h>
 
+#include "libavcodec/avcodec.h"
+
 #include "packet_internal.h"
 
 #include "avformat.h"
@@ -120,11 +122,32 @@ typedef struct FFFormatContext {
     int missing_streams;
 
     /**
+     * Set if program ids are strictly monotonic.
+     */
+    int program_ids_monotonic;
+
+    /**
      * Shared libcurl event loop, created on demand on the first use. Freed on
      * context free. This allows to share libcurl state across URLContexts,
      * scoped to this context.
      */
     struct CurlLoop *curl_loop;
+
+    /**
+     * Set while a seek with AVSEEK_FLAG_PREROLL runs, for a demuxer to land
+     * on a keyframe from which the pictures are whole at the target. The
+     * flag itself is not passed to the demuxer.
+     */
+    int seek_has_preroll_flag;
+    /**
+     * The requested timestamp of that seek, before the pre-roll moves it
+     * back, and its lower bound, INT64_MIN when it has none, in the time
+     * base of the seek. The first whole picture decoded from the keyframe
+     * must come between them.
+     */
+    int64_t seek_ts;
+    int64_t seek_min_ts;
+    AVRational seek_time_base;
 } FFFormatContext;
 
 static av_always_inline FFFormatContext *ffformatcontext(AVFormatContext *s)
@@ -239,6 +262,26 @@ typedef struct FFStream {
     int64_t last_discard_sample;
 
     /**
+     * Set by a seek, cleared on the next packet of the stream, which gets in
+     * skip_samples the rest of the priming if it is inside it, and when
+     * seek_preroll is set and it is not the first packet of the stream, at
+     * least the seek pre-roll of the codec. After the priming, a seek to the
+     * start of the stream gets none.
+     */
+    int seek_discard;
+
+    /**
+     * Set with seek_discard when the seek had AVSEEK_FLAG_PREROLL.
+     */
+    int seek_preroll;
+
+    /**
+     * Set with seek_discard when the target of the seek is at or before the
+     * start of this stream.
+     */
+    int seek_to_start;
+
+    /**
      * Number of internally decoded frames, used internally in libavformat, do not access
      * its lifetime differs from info which is why it is not in that structure.
      */
@@ -319,6 +362,12 @@ typedef struct FFStream {
 
     /* av_read_frame() support */
     enum AVStreamParseType need_parsing;
+    /** The buffered parser output already had its leading-only skip removed. */
+    int parse_skip_filtered;
+    /** Start offset of the oldest packet in the parser's descriptor ring. */
+    int64_t parse_flags_start;
+    /** Parser descriptor slots, followed by the pending frame's flags. */
+    uint8_t parse_flags[AV_PARSER_PTS_NB + 1];
     struct AVCodecParserContext *parser;
 
     /**

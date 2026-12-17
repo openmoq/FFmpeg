@@ -30,6 +30,8 @@
 #define PROF_TEMP_OFFSET (MAX_PB_SIZE + 32)
 static const int bcw_w_lut[] = {4, 5, 3, 10, -2};
 
+#define HIGHBD_MULTIPLIER(bd) (((bd) + 2) >> 3)
+
 static void subpic_get_rect(VVCRect *r, const VVCFrame *src_frame, const int subpic_idx, const int is_chroma)
 {
     const VVCSPS *sps = src_frame->sps;
@@ -322,8 +324,9 @@ static void mc_bi(VVCLocalContext *lc, uint8_t *dst, const ptrdiff_t dst_stride,
     const int hs              = fc->ps.sps->hshift[c_idx];
     const int vs              = fc->ps.sps->vshift[c_idx];
     const int idx             = av_log2(block_w) - 1;
+    const int mult            = HIGHBD_MULTIPLIER(fc->ps.sps->bit_depth);
     const VVCFrame *refs[]    = { ref0, ref1 };
-    int16_t *tmp[]            = { lc->pred.tmp + sb_bdof_flag * PROF_TEMP_OFFSET, lc->pred.tmp1 + sb_bdof_flag * PROF_TEMP_OFFSET };
+    int16_t *tmp[]            = { lc->pred.tmp + sb_bdof_flag * PROF_TEMP_OFFSET * mult, lc->pred.tmp1 + sb_bdof_flag * PROF_TEMP_OFFSET * mult };
     const int is_chroma       = !!c_idx;
     const int hpel_if_idx     = is_chroma ? 0 : pu->mi.hpel_if_idx;
 
@@ -377,9 +380,25 @@ static const int8_t* inter_filter_scaled(const int scale, const int is_chroma, c
 #define INTER_FILTER_SCALED(scale) inter_filter_scaled(scale, is_chroma, is_affine)
 
 #define SCALED_CHROMA_ADDIN(scale, collocated_flag) (is_chroma ? (collocated_flag ? 0 : 8 * (scale - (1 << 14))) : 0)
-#define SCALED_REF_SB(off, scaling_off, ref_mv, scale, add, shift) ((((off - (scaling_off << shift)) << (4 + shift)) + ref_mv) * scale + add)
-#define SCALED_REF(ref_sb, offset, shift) (FFSIGN(ref_sb) * ((FFABS(ref_sb) + (128 << is_chroma)) >> (8 + is_chroma)) + (offset << (10 - shift)) + (32 >> is_chroma))
+// Window offsets are in luma samples; block positions are in component samples.
+#define SCALED_REF_SB(off, scaling_off, ref_mv, scale, add, shift) (((((int64_t)(off) << (4 + shift)) - (scaling_off) * (1 << 4)) + ref_mv) * scale + add)
+#define SCALED_REF(ref_sb, offset, shift) (FFSIGN(ref_sb) * ((FFABS(ref_sb) + (128 << shift)) >> (8 + shift)) + (offset * (1 << (10 - shift))) + (32 >> is_chroma))
 #define SCALED_STEP(scale) ((scale + 8) >> 4)
+
+static void scaled_ref_y_and_step(const VVCLocalContext *lc, const VVCRefPic *refp, const Mv *mv, const int y_off, const int c_idx,
+    int64_t *y, int *dy)
+{
+    const VVCFrameContext *fc = lc->fc;
+    const VVCSPS *sps         = fc->ps.sps;
+    const int is_chroma       = !!c_idx;
+    const int vs              = sps->vshift[c_idx];
+    const int top_offset      = fc->ref->scaling_win.top_offset;
+    const int addy            = SCALED_CHROMA_ADDIN(refp->scale[1], sps->r->sps_chroma_vertical_collocated_flag);
+    const int64_t refy_sb     = SCALED_REF_SB(y_off, top_offset, mv->y, refp->scale[1], addy, vs);
+
+    *y  = SCALED_REF(refy_sb, refp->ref->scaling_win.top_offset, vs);
+    *dy = SCALED_STEP(refp->scale[1]);
+}
 
 static void scaled_ref_pos_and_step(const VVCLocalContext *lc, const VVCRefPic *refp, const Mv *mv, const int x_off, const int y_off, const int c_idx,
     int *x, int *y, int *dx, int *dy)
@@ -388,18 +407,34 @@ static void scaled_ref_pos_and_step(const VVCLocalContext *lc, const VVCRefPic *
     const VVCSPS *sps         = fc->ps.sps;
     const int is_chroma       = !!c_idx;
     const int hs              = sps->hshift[c_idx];
-    const int vs              = sps->vshift[c_idx];
     const int left_offset     = fc->ref->scaling_win.left_offset;
-    const int top_offset      = fc->ref->scaling_win.top_offset;
     const int addx            = SCALED_CHROMA_ADDIN(refp->scale[0], sps->r->sps_chroma_horizontal_collocated_flag);
-    const int addy            = SCALED_CHROMA_ADDIN(refp->scale[1], sps->r->sps_chroma_vertical_collocated_flag);
-    const int refx_sb         = SCALED_REF_SB(x_off, left_offset, mv->x, refp->scale[0], addx, hs);
-    const int refy_sb         = SCALED_REF_SB(y_off, top_offset,  mv->y, refp->scale[1], addy, vs);
+    const int64_t refx_sb     = SCALED_REF_SB(x_off, left_offset, mv->x, refp->scale[0], addx, hs);
+    int64_t ref_y;
 
-    *x  = SCALED_REF(refx_sb, left_offset, hs);
-    *y  = SCALED_REF(refy_sb, top_offset, vs);
+    *x  = SCALED_REF(refx_sb, refp->ref->scaling_win.left_offset, hs);
     *dx = SCALED_STEP(refp->scale[0]);
-    *dy = SCALED_STEP(refp->scale[1]);
+    scaled_ref_y_and_step(lc, refp, mv, y_off, c_idx, &ref_y, dy);
+    *y  = ref_y;
+}
+
+static int64_t scaled_ref_end(const int64_t pos, const int size, const int step)
+{
+    const int64_t end  = SCALED_INT(pos + (int64_t)size * step);
+    const int64_t last = SCALED_INT(pos + (int64_t)(size - 1) * step);
+    return end + (end == last);
+}
+
+int64_t ff_vvc_scaled_ref_y_end(const VVCLocalContext *lc, const VVCRefPic *refp,
+                                const Mv *mv, const int y0, const int height, const int c_idx)
+{
+    const VVCSPS *sps = lc->fc->ps.sps;
+    const int vs      = sps->vshift[c_idx];
+    int64_t y;
+    int dy;
+
+    scaled_ref_y_and_step(lc, refp, mv, y0 >> vs, c_idx, &y, &dy);
+    return scaled_ref_end(y, height >> vs, dy) * (1 << vs);
 }
 
 static void emulated_edge_scaled(VVCLocalContext *lc, const uint8_t **src, ptrdiff_t *src_stride, int *src_height,
@@ -407,12 +442,8 @@ static void emulated_edge_scaled(VVCLocalContext *lc, const uint8_t **src, ptrdi
 {
     const int x_off         = SCALED_INT(x);
     const int y_off         = SCALED_INT(y);
-    const int x_end         = SCALED_INT(x + w * dx);
-    const int y_end         = SCALED_INT(y + h * dy);
-    const int x_last        = SCALED_INT(x + (w - 1) * dx);
-    const int y_last        = SCALED_INT(y + (h - 1) * dy);
-    const int block_w       = x_end - x_off + (x_end == x_last);
-    const int block_h       = *src_height = y_end - y_off + (y_end == y_last);
+    const int block_w       = scaled_ref_end(x, w, dx) - x_off;
+    const int block_h       = *src_height = scaled_ref_end(y, h, dy) - y_off;
     const int wrap_enabled  = 0;
 
     MC_EMULATED_EDGE(lc->pred.edge_emu_buffer, src, src_stride, x_off, y_off);
@@ -434,7 +465,8 @@ static void mc_scaled(VVCLocalContext *lc, int16_t *dst, const VVCRefPic *refp, 
 
     scaled_ref_pos_and_step(lc, refp, mv, x_off, y_off, c_idx, &x, &y, &dx, &dy);
     emulated_edge_scaled(lc, &src, &src_stride, &src_height, refp->ref, x, y, dx, dy, block_w, block_h, is_chroma);
-    fc->vvcdsp.inter.put_scaled[is_chroma][idx](dst, src, src_stride, src_height, x, y, dx, dy, block_h, hf, vf, block_w);
+    fc->vvcdsp.inter.put_scaled[is_chroma][idx](dst, src, src_stride, src_height, x, y, dx, dy, block_h, hf, vf,
+        block_w, lc->pred.scaled_tmp);
 }
 
 static void mc_uni_scaled(VVCLocalContext *lc, uint8_t *dst, const ptrdiff_t dst_stride, const VVCRefPic *refp,
@@ -458,10 +490,10 @@ static void mc_uni_scaled(VVCLocalContext *lc, uint8_t *dst, const ptrdiff_t dst
 
     if (derive_weight_uni(&denom, &wx, &ox, lc, mvf, c_idx)) {
         fc->vvcdsp.inter.put_uni_w_scaled[is_chroma][idx](dst, dst_stride, src, src_stride, src_height,
-            x, y, dx, dy, block_h, denom, wx, ox, hf, vf, block_w);
+            x, y, dx, dy, block_h, denom, wx, ox, hf, vf, block_w, lc->pred.scaled_tmp);
     } else {
         fc->vvcdsp.inter.put_uni_scaled[is_chroma][idx](dst, dst_stride, src, src_stride, src_height,
-            x, y, dx, dy, block_h, hf, vf, block_w);
+            x, y, dx, dy, block_h, hf, vf, block_w, lc->pred.scaled_tmp);
     }
 }
 
@@ -492,7 +524,7 @@ static void luma_prof_uni(VVCLocalContext *lc, uint8_t *dst, const ptrdiff_t dst
     const VVCFrameContext *fc = lc->fc;
     const uint8_t *src        = ref->frame->data[LUMA];
     ptrdiff_t src_stride      = ref->frame->linesize[LUMA];
-    uint16_t *prof_tmp        = lc->pred.tmp + PROF_TEMP_OFFSET;
+    int16_t *prof_tmp         = lc->pred.tmp + PROF_TEMP_OFFSET * HIGHBD_MULTIPLIER(fc->ps.sps->bit_depth);
     const int idx             = av_log2(block_w) - 1;
     const int lx              = mvf->pred_flag - PF_L0;
     const Mv *mv              = mvf->mv + lx;
@@ -535,7 +567,7 @@ static void luma_prof(VVCLocalContext *lc, int16_t *dst, const VVCFrame *ref,
     const int oy              = y_off + (mv->y >> 4);
     const int idx             = av_log2(block_w) - 1;
     const int is_chroma       = 0;
-    int16_t *prof_tmp         = lc->pred.prof_tmp + PROF_TEMP_OFFSET;
+    int16_t *prof_tmp         = lc->pred.prof_tmp + PROF_TEMP_OFFSET * HIGHBD_MULTIPLIER(fc->ps.sps->bit_depth);
     ptrdiff_t src_stride      = ref->frame->linesize[LUMA];
     const uint8_t *src        = ref->frame->data[LUMA];
     const int8_t *hf          = ff_vvc_inter_luma_filters[VVC_INTER_LUMA_FILTER_TYPE_AFFINE][mx];

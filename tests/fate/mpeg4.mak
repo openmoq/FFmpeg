@@ -11,6 +11,11 @@ FATE_MPEG4-$(call DEMMUX, AVI, AVI, MPEG4_UNPACK_BFRAMES_BSF) += fate-mpeg4-bsf-
 fate-mpeg4-packed: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg4/packed_bframes.avi -flags +bitexact -fflags +bitexact -fps_mode cfr
 FATE_MPEG4-$(call FRAMECRC, AVI, MPEG4, MPEG4VIDEO_PARSER) += fate-mpeg4-packed
 
+# Interlaced P-VOPs with quarter sample field vectors (16x8 blocks).
+FATE_MPEG4_FFMPEG-$(call TRANSCODE, MPEG4, M4V, LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER WEAVE_FILTER MPEG4VIDEO_PARSER) += fate-mpeg4-field-qpel
+fate-mpeg4-field-qpel: CMD = transcode lavfi "testsrc2=size=352x144:rate=50,weave" m4v \
+    "-c:v mpeg4 -qscale 5 -flags +qpel+ildct+ilme -mbd rd -frames:v 12"
+
 FATE_MPEG4-$(call FRAMECRC, M4V, MPEG4, MPEG4VIDEO_PARSER SCALE_FILTER) \
                           += fate-mpeg4-simple-studio-profile
 fate-mpeg4-simple-studio-profile: CMD = framecrc -bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg4/mpeg4_sstp_dpcm.m4v -sws_flags +accurate_rnd+bitexact -pix_fmt yuv422p10le -vf scale
@@ -27,5 +32,13 @@ fate-m4v-cfr: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/
 FATE_MPEG4-$(call FRAMECRC, MOV, H264, AAC_DECODER) += fate-mpeg4-fragmented-seek
 fate-mpeg4-fragmented-seek: CMD = framecrc -use_mfra_for pts -ss 1.04 -copyts -noaccurate_seek -i $(TARGET_SAMPLES)/mpeg4/fragmented.mp4 -frames:v 1 -an
 
+# VO colour description with primaries 0 (forbidden), trc 3 and matrix 3 (reserved)
+FATE_MPEG4_FFPROBE-$(call DEMDEC, M4V, MPEG4) += fate-mpeg4-reserved-color-tags
+fate-mpeg4-reserved-color-tags: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v error \
+    -show_entries frame=color_primaries,color_transfer,color_space -of default=nw=1 \
+    $(TARGET_SAMPLES)/mpeg4/reserved-color-tags.m4v
+
 FATE_SAMPLES_AVCONV += $(FATE_MPEG4-yes)
-fate-mpeg4: $(FATE_MPEG4-yes)
+FATE_FFMPEG += $(FATE_MPEG4_FFMPEG-yes)
+FATE_SAMPLES_FFPROBE += $(FATE_MPEG4_FFPROBE-yes)
+fate-mpeg4: $(FATE_MPEG4-yes) $(FATE_MPEG4_FFPROBE-yes) $(FATE_MPEG4_FFMPEG-yes)

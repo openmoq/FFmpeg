@@ -12,6 +12,7 @@
 # =======
 libavcodec/.*aac.* @lynne
 libavcodec/.*ac3.* @lynne
+libavcodec/ac3dec.* @ayoubnabil
 libavcodec/.*adpcm.* @zane @pross
 libavcodec/anm.* @pross
 libavcodec/amf.* @OvchinnikovDmitrii @ArazIusubov
@@ -21,11 +22,13 @@ libavcodec/.*atrac9.* @lynne
 libavcodec/bink.* @pross
 libavcodec/bintext.* @pross
 libavcodec/.*bitpacked.* @lynne
+libavcodec/.*cavs.* @Rainbaby
 libavcodec/.*d3d12va.* @jianhuaw @tong1wu @younengxiao
 libavcodec/.*dirac.* @lynne
 libavcodec/.*dovi_rpu.* @haasn
 libavcodec/dpx.* @pross
 libavcodec/dsd.* @pross
+libavcodec/eac3dec.* @ayoubnabil
 libavcodec/eacmv.* @pross
 libavcodec/eaidct.* @pross
 libavcodec/eamad.* @pross
@@ -45,19 +48,19 @@ libavcodec/jv.* @pross
 libavcodec/.*jxl.* @lynne @Traneptora
 libavcodec/.*lcms2.* @haasn
 libavcodec/lead.* @pross
-libavcodec/mediacodec* @quink
-libavcodec/mjpeg* @michaelni
+libavcodec/mediacodec.* @quink
+libavcodec/mjpeg.* @michaelni
 libavcodec/mmvideo.* @pross
 libavcodec/msp2.* @pross
 libavcodec/mvc.* @pross
-libavcodec/oh* @quink
+libavcodec/oh.* @quink
 libavcodec/.*opus.* @lynne
 libavcodec/pictor.* @pross
 libavcodec/.*png.* @Traneptora
 libavcodec/.*prores.* @lynne
 libavcodec/rangecoder.* @michaelni
 libavcodec/ratecontrol.* @michaelni
-libavcodec/rkmpp* @quink
+libavcodec/rkmpp.* @quink
 libavcodec/rv60.* @pross
 libavcodec/sgirle.* @pross
 libavcodec/.*siren.* @lynne
@@ -97,7 +100,8 @@ libavcodec/x86/vpx.* @rbultje
 # =======
 libavfilter/af_loudnorm.* @kylophone
 libavfilter/af_whisper.* @vpalmisano
-libavfilter/.*_amf* @OvchinnikovDmitrii @ArazIusubov
+libavfilter/.*_amf.* @OvchinnikovDmitrii @ArazIusubov
+libavfilter/.*_d3d12.* @younengxiao
 libavfilter/avfiltergraph.* @haasn
 libavfilter/colorspace.* @rbultje
 libavfilter/formats.* @haasn
@@ -134,6 +138,7 @@ libavformat/argo_.* @zane
 libavformat/bink.* @pross
 libavformat/bintext.* @pross
 libavformat/caf.* @pross
+libavformat/cavsvideo.* @Rainbaby
 libavformat/cine.* @pross
 libavformat/dsf.* @pross
 libavformat/eacdata.* @pross
@@ -144,7 +149,7 @@ libavformat/frm.* @pross
 libavformat/hls.* @kasper93
 libavformat/hxvs.* @quink
 libavformat/iamf.* @jamrial
-libavformat/id3v2* @toots
+libavformat/id3v2.* @toots
 libavformat/icecast.c @ePirat
 libavformat/ico.* @pross
 libavformat/iff.* @pross
@@ -152,25 +157,30 @@ libavformat/.*jpegxl.* @Traneptora
 libavformat/jv.* @pross
 libavformat/.*jxl.* @Traneptora
 libavformat/kvag.* @zane
+libavformat/libcurl.* @kasper93
 libavformat/mccdec.* @programmerjake
 libavformat/mccenc.* @programmerjake
 libavformat/mlv.* @pross
 libavformat/mm.* @pross
+libavformat/mov.* @bcoudurier
 libavformat/msp.* @pross
 libavformat/mv.* @pross
+libavformat/mxf.* @bcoudurier
 libavformat/ogg.* @toots
 libavformat/pp_bnk.* @zane
 libavformat/rm.* @pross
 libavformat/sauce.* @pross
 libavformat/scd.* @zane
+libavformat/tls.* @JackLau
 libavformat/tty.* @pross
+libavformat/vorbis/comment/reader[.]c @toots
 libavformat/whip.c @JackLau
 libavformat/wsd.* @pross
 libavformat/wtv.* @pross
 
 # avutil
 # ======
-libavutil/.*_amf* @OvchinnikovDmitrii @ArazIusubov
+libavutil/.*_amf.* @OvchinnikovDmitrii @ArazIusubov
 libavutil/.*crc.* @lynne @michaelni
 libavutil/.*d3d12va.* @jianhuaw @tong1wu @younengxiao
 libavutil/csp.* @rbultje @haasn
@@ -228,16 +238,18 @@ doc/.* @GyanD
 # Frameworks
 # ==========
 .*d3d12va.* @jianhuaw @tong1wu @younengxiao
-.*vulkan.* @lynne @haasn
+.*vulkan.* @lynne
 
 # tests
 # =====
+tests/.*cavs.* @Rainbaby
 tests/checkasm/riscv/.* @Courmisch
 libavutil/tests/ambient_viewing_environment.* @MarcosAsh
 libavutil/tests/buffer.* @MarcosAsh
 libavutil/tests/csp.* @MarcosAsh
 libavutil/tests/dovi_meta.* @MarcosAsh
 libavutil/tests/downmix_info.* @MarcosAsh
+libavutil/tests/frame.* @MarcosAsh
 libavutil/tests/hdr_dynamic_metadata.* @MarcosAsh
 libavutil/tests/hdr_dynamic_vivid_metadata.* @MarcosAsh
 libavutil/tests/mastering_display_metadata.* @MarcosAsh
@@ -252,6 +264,7 @@ tests/ref/fate/buffer @MarcosAsh
 tests/ref/fate/csp @MarcosAsh
 tests/ref/fate/dovi_meta @MarcosAsh
 tests/ref/fate/downmix_info @MarcosAsh
+tests/ref/fate/frame @MarcosAsh
 tests/ref/fate/hdr_dynamic_metadata @MarcosAsh
 tests/ref/fate/hdr_dynamic_vivid_metadata @MarcosAsh
 tests/ref/fate/mastering_display_metadata @MarcosAsh

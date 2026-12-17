@@ -403,7 +403,9 @@ typedef struct VC1Context{
     int parse_only;              ///< Context is used within parser
     int resync_marker;           ///< could this stream contain resync markers
 
-    DECLARE_ALIGNED_32(int16_t, blocks)[6][64];
+    // FIXME: The 4x4 and 4x8 LASX and 4x8 MSA inverse transform DSP functions
+    // overread the (offsetted) input block, hence the padding.
+    DECLARE_ALIGNED_32(int16_t, blk)[64 + 4 * (HAVE_LASX || HAVE_MSA)];
 } VC1Context;
 
 /**
@@ -416,6 +418,22 @@ typedef struct VC1Context{
 int ff_vc1_decode_sequence_header(AVCodecContext *avctx, VC1Context *v, GetBitContext *gb);
 
 int ff_vc1_decode_entry_point(AVCodecContext *avctx, VC1Context *v, GetBitContext *gb);
+
+/**
+ * Read the sequence and entry point headers carried in VC-1 extradata
+ *
+ * Walks the markers of VC1/WVC1/WVP2 extradata and feeds every sequence header
+ * and entry point it finds to the readers above. Callers decide what an absent
+ * or unreadable header means: the decoder needs both and fails without them,
+ * the parser takes what it gets.
+ *
+ * @param avctx Codec context holding the extradata to read
+ * @param seq_initialized Set to 1 if a sequence header was read
+ * @param ep_initialized Set to 1 if an entry point was read
+ * @return 0 on success, a negative AVERROR on a malformed header
+ */
+int ff_vc1_decode_extradata(AVCodecContext *avctx, VC1Context *v,
+                            int *seq_initialized, int *ep_initialized);
 
 int ff_vc1_parse_frame_header    (VC1Context *v, GetBitContext *gb);
 int ff_vc1_parse_frame_header_adv(VC1Context *v, GetBitContext *gb);

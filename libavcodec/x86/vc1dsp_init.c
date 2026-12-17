@@ -1,5 +1,5 @@
 /*
- * VC-1 and WMV3 - DSP functions MMX-optimized
+ * VC-1 and WMV3 - ASM-optimized DSP functions
  * Copyright (c) 2007 Christophe GISQUET <christophe.gisquet@free.fr>
  *
  * Permission is hereby granted, free of charge, to any person
@@ -28,7 +28,6 @@
 #include "libavutil/cpu.h"
 #include "libavutil/x86/cpu.h"
 #include "libavcodec/vc1dsp.h"
-#include "vc1dsp.h"
 #include "config.h"
 
 #define LOOP_FILTER4(EXT) \
@@ -74,6 +73,14 @@ void ff_vc1_inv_trans_8x4_dc_sse2(uint8_t *dest, ptrdiff_t linesize,
                                   int16_t *block);
 void ff_vc1_inv_trans_8x8_dc_sse2(uint8_t *dest, ptrdiff_t linesize,
                                   int16_t *block);
+void ff_vc1_inv_trans_4x4_sse2(uint8_t *dest, ptrdiff_t linesize,
+                               int16_t *block);
+void ff_vc1_inv_trans_4x8_sse2(uint8_t *dest, ptrdiff_t linesize,
+                               int16_t *block);
+void ff_vc1_inv_trans_8x4_sse2(uint8_t *dest, ptrdiff_t linesize,
+                               int16_t *block);
+void ff_vc1_inv_trans_8x8_sse2(int16_t block[64]);
+void ff_vc1_inv_trans_8x8_avx2(int16_t block[64]);
 
 #define MSPEL_FUNC(OP, X, Y, SIZE, XMM)                                     \
     void ff_vc1_ ## OP ## _mspel_mc ## X ## Y ## _ ## SIZE ##_ ## XMM       \
@@ -91,16 +98,6 @@ av_cold void ff_vc1dsp_init_x86(VC1DSPContext *dsp)
 {
     int cpu_flags = av_get_cpu_flags();
 
-#if HAVE_X86_6REGS && HAVE_INLINE_ASM && HAVE_MMX_EXTERNAL
-    if (HAVE_X86_6REGS && INLINE_MMX(cpu_flags))
-        if (EXTERNAL_MMX(cpu_flags))
-        ff_vc1dsp_init_mmx(dsp);
-
-    if (HAVE_X86_6REGS && INLINE_MMXEXT(cpu_flags))
-        if (EXTERNAL_MMXEXT(cpu_flags))
-        ff_vc1dsp_init_mmxext(dsp);
-#endif /* HAVE_X86_6REGS && HAVE_INLINE_ASM && HAVE_MMX_EXTERNAL */
-
 #define ASSIGN_LF4(EXT) \
         dsp->vc1_v_loop_filter4  = ff_vc1_v_loop_filter4_ ## EXT; \
         dsp->vc1_h_loop_filter4  = ff_vc1_h_loop_filter4_ ## EXT
@@ -115,6 +112,12 @@ av_cold void ff_vc1dsp_init_x86(VC1DSPContext *dsp)
         dsp->vc1_inv_trans_4x8_dc                = ff_vc1_inv_trans_4x8_dc_sse2;
         dsp->vc1_inv_trans_8x4_dc                = ff_vc1_inv_trans_8x4_dc_sse2;
         dsp->vc1_inv_trans_4x4_dc                = ff_vc1_inv_trans_4x4_dc_sse2;
+        dsp->vc1_inv_trans_4x4                   = ff_vc1_inv_trans_4x4_sse2;
+        dsp->vc1_inv_trans_4x8                   = ff_vc1_inv_trans_4x8_sse2;
+        dsp->vc1_inv_trans_8x4                   = ff_vc1_inv_trans_8x4_sse2;
+#if ARCH_X86_64
+        dsp->vc1_inv_trans_8x8                   = ff_vc1_inv_trans_8x8_sse2;
+#endif
 
         ASSIGN_LF816(sse2);
 
@@ -130,11 +133,24 @@ av_cold void ff_vc1dsp_init_x86(VC1DSPContext *dsp)
         MSPEL_FUNCS(0, 2, ssse3);
         MSPEL_FUNCS(0, 3, ssse3);
         MSPEL_FUNCS(1, 0, ssse3);
+        MSPEL_FUNCS(1, 1, ssse3);
+        MSPEL_FUNCS(1, 2, ssse3);
+        MSPEL_FUNCS(1, 3, ssse3);
         MSPEL_FUNCS(2, 0, ssse3);
+        MSPEL_FUNCS(2, 1, ssse3);
+        MSPEL_FUNCS(2, 2, ssse3);
+        MSPEL_FUNCS(2, 3, ssse3);
         MSPEL_FUNCS(3, 0, ssse3);
+        MSPEL_FUNCS(3, 1, ssse3);
+        MSPEL_FUNCS(3, 2, ssse3);
+        MSPEL_FUNCS(3, 3, ssse3);
     }
     if (EXTERNAL_SSE4(cpu_flags)) {
         dsp->vc1_h_loop_filter8  = ff_vc1_h_loop_filter8_sse4;
         dsp->vc1_h_loop_filter16 = vc1_h_loop_filter16_sse4;
     }
+#if ARCH_X86_64
+    if (EXTERNAL_AVX2_FAST(cpu_flags))
+        dsp->vc1_inv_trans_8x8 = ff_vc1_inv_trans_8x8_avx2;
+#endif
 }

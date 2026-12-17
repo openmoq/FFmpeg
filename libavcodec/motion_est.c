@@ -1149,11 +1149,12 @@ static int estimate_motion_b(MPVEncContext *const s, int mb_x, int mb_y,
         c->pred_x = P_LEFT[0];
         c->pred_y = P_LEFT[1];
 
-        if(mv_table == s->b_forw_mv_table){
-            mv_scale= (s->c.pb_time<<16) / (s->c.pp_time<<shift);
-        }else{
-            mv_scale = ((s->c.pb_time - s->c.pp_time) * (1 << 16)) / (s->c.pp_time<<shift);
-        }
+        int64_t pp = s->c.next_pic.ptr->f->pts - s->c.last_pic.ptr->f->pts;
+        int64_t pb = s->c. cur_pic.ptr->f->pts - s->c.last_pic.ptr->f->pts;
+        if (mv_table == s->b_forw_mv_table)
+            mv_scale = (pb << (16 - shift)) / pp;
+        else
+            mv_scale = (pb - pp) * (1 << (16 - shift)) / pp;
 
         dmin = ff_epzs_motion_search(s, &mx, &my, P, 0, ref_index, s->p_mv_table, mv_scale, 0, 16);
     }
@@ -1484,6 +1485,11 @@ static inline int direct_search(MPVEncContext *const s, int mb_x, int mb_y)
     return dmin;
 }
 
+static int b_frame_mb_var(int score)
+{
+    return FFMIN(((int64_t)score * score + 32768) >> 16, UINT16_MAX);
+}
+
 void ff_estimate_b_frame_motion(MPVEncContext *const s,
                              int mb_x, int mb_y)
 {
@@ -1501,7 +1507,7 @@ void ff_estimate_b_frame_motion(MPVEncContext *const s,
     if (s->c.codec_id == AV_CODEC_ID_MPEG4 && s->c.next_pic.mbskip_table[xy]) {
         int score= direct_search(s, mb_x, mb_y); //FIXME just check 0,0
 
-        score= ((unsigned)(score*score + 128*256))>>16;
+        score = b_frame_mb_var(score);
         c->mc_mb_var_sum_temp += score;
         s->mc_mb_var[mb_y*s->c.mb_stride + mb_x] = score; //FIXME use SSE
         s->mb_type[mb_y*s->c.mb_stride + mb_x]= CANDIDATE_MB_TYPE_DIRECT0;
@@ -1571,7 +1577,7 @@ void ff_estimate_b_frame_motion(MPVEncContext *const s,
             type= CANDIDATE_MB_TYPE_BACKWARD_I;
         }
 
-        score= ((unsigned)(score*score + 128*256))>>16;
+        score = b_frame_mb_var(score);
         c->mc_mb_var_sum_temp += score;
         s->mc_mb_var[mb_y*s->c.mb_stride + mb_x] = score; //FIXME use SSE
     }

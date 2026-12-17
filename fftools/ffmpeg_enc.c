@@ -81,6 +81,7 @@ void enc_free(Encoder **penc)
         av_freep(&enc->enc_ctx->stats_in);
     avcodec_free_context(&enc->enc_ctx);
     av_dict_free(&enc->encoder_opts);
+    av_freep(&enc->reinit_opts);
 
     av_freep(penc);
 }
@@ -244,6 +245,12 @@ static int enc_reopen(void *opaque, const AVFrame *frame,
     if (ret < 0)
         return ret;
 
+    // Use frame tags as defaults for properties the output filter does not negotiate.
+    if (frame && enc->type == AVMEDIA_TYPE_VIDEO) {
+        enc_ctx->color_primaries = frame->color_primaries;
+        enc_ctx->color_trc       = frame->color_trc;
+    }
+
     threads_manual = !!av_dict_get(encoder_opts, "threads", NULL, 0);
     ret = apply_enc_options(e, &encoder_opts);
     av_dict_free(&encoder_opts);
@@ -334,22 +341,9 @@ static int enc_reopen(void *opaque, const AVFrame *frame,
          * requested values, since we forward them to the filter graph.
          */
         enc_ctx->color_range            = frame->color_range;
-        enc_ctx->color_primaries        = frame->color_primaries;
-        enc_ctx->color_trc              = frame->color_trc;
         enc_ctx->colorspace             = frame->colorspace;
         enc_ctx->alpha_mode             = frame->alpha_mode;
-
-        /* Video properties which are not part of filter graph negotiation */
-        if (enc_ctx->chroma_sample_location == AVCHROMA_LOC_UNSPECIFIED) {
-            enc_ctx->chroma_sample_location = frame->chroma_location;
-        } else if (enc_ctx->chroma_sample_location != frame->chroma_location &&
-                   frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED) {
-            av_log(e, AV_LOG_WARNING,
-                   "Requested chroma sample location '%s' does not match the "
-                   "frame tagged sample location '%s'; result may be incorrect.\n",
-                   av_chroma_location_name(enc_ctx->chroma_sample_location),
-                   av_chroma_location_name(frame->chroma_location));
-        }
+        enc_ctx->chroma_sample_location = frame->chroma_location;
 
         if (enc_ctx->flags & (AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME) ||
             (frame->flags & AV_FRAME_FLAG_INTERLACED)) {
@@ -525,7 +519,7 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, const AVSubtitle *
 
         av_shrink_packet(pkt, subtitle_out_size);
         pkt->time_base = AV_TIME_BASE_Q;
-        pkt->pts       = sub->pts;
+        pkt->pts       = pts;
         pkt->duration = av_rescale_q(sub->end_display_time, (AVRational){ 1, 1000 }, pkt->time_base);
         if (enc->codec_id == AV_CODEC_ID_DVB_SUBTITLE) {
             /* XXX: the pts correction is handled here. Maybe handling
