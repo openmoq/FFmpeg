@@ -226,7 +226,7 @@ typedef struct MOQContext {
     char *video_track_name;
     char *audio_track_name;
     char *ca_file;
-    int insecure;
+    int tls_verify;
     int packaging;
     int draft;
     int audio_fragment_frames;
@@ -956,7 +956,7 @@ static av_cold int moq_init(AVFormatContext *s)
     moq_endpoint_cfg_t ecfg;
     moq_endpoint_cfg_init(&ecfg);
     ecfg.url                  = moq_bytes_cstr(s->url);
-    ecfg.insecure_skip_verify = ctx->insecure;
+    ecfg.insecure_skip_verify = !ctx->tls_verify;
     if (ctx->ca_file)
         ecfg.ca_file = moq_bytes_cstr(ctx->ca_file);
 
@@ -1324,8 +1324,8 @@ static const AVOption options[] = {
     { "moq_namespace", "Namespace to announce in MOQT's serialized name form: fields joined by '-', bytes other than a-z, A-Z, 0-9 and _ as .xx (e.g. demo-live, example.2enet-live)", OFFSET(namespace_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
     { "moq_video_track", "Catalog name of the video track, when there is one video stream; several need -metadata:s:v:N moq_track=NAME", OFFSET(video_track_name), AV_OPT_TYPE_STRING, { .str = "video" }, 0, 0, ENC },
     { "moq_audio_track", "Catalog name of the audio track, when there is one audio stream; several need -metadata:s:a:N moq_track=NAME", OFFSET(audio_track_name), AV_OPT_TYPE_STRING, { .str = "audio" }, 0, 0, ENC },
-    { "moq_ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
-    { "moq_insecure", "Skip relay certificate verification (testing only)", OFFSET(insecure), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, ENC },
+    { "ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
+    { "tls_verify", "Verify the relay certificate", OFFSET(tls_verify), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, ENC },
     { "moq_drain_timeout", "How long the trailer waits for queued media to be sent", OFFSET(drain_timeout), AV_OPT_TYPE_DURATION, { .i64 = MOQ_DRAIN_TIMEOUT_US }, 1, INT64_MAX, ENC },
     { "moq_draft", "MOQT draft to negotiate", OFFSET(draft), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 22, ENC, .unit = "draft" },
         { "auto", "offer every supported draft, newest first, and let the relay choose", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "draft" },
