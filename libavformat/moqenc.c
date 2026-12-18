@@ -235,6 +235,7 @@ typedef struct MOQContext {
     int64_t drain_timeout; /* microseconds */
     int64_t initial_group_id;
     int end_on_exit;
+    int force_forward;
 
     moq_version_t version;
 
@@ -979,6 +980,7 @@ static av_cold int moq_init(AVFormatContext *s)
     scfg.namespace_.count    = ctx->ns_count;
     scfg.publish_tracks      = 1;
     scfg.drop_without_demand = 1;
+    scfg.publish_before_ok   = ctx->force_forward;
     if (ctx->initial_group_id != MOQ_GROUP_ID_AUTO) {
         scfg.has_initial_group_id = true;
         if (ctx->initial_group_id == MOQ_GROUP_ID_WALLCLOCK)
@@ -1343,6 +1345,7 @@ static const AVOption options[] = {
         { "auto", "libmoq's default: 0 on draft-16 and draft-18, the wall clock on draft-22", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_GROUP_ID_AUTO }, 0, 0, ENC, .unit = "initial_group_id" },
         { "wallclock", "milliseconds since the Unix epoch when the muxer starts", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_GROUP_ID_WALLCLOCK }, 0, 0, ENC, .unit = "initial_group_id" },
     { "moq_end_on_exit", "End every track when the muxer closes; disable it when the publisher will be restarted under the same namespace", OFFSET(end_on_exit), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, ENC },
+    { "moq_force_forward", "Send media without waiting for the relay's PUBLISH_OK", OFFSET(force_forward), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, ENC },
     { NULL },
 };
 
