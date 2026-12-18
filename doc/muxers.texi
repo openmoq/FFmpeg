@@ -3288,6 +3288,11 @@ Offer every draft supported by libmoq, newest first, and let the relay choose.
 Offer only that draft. The connection fails if the relay does not support it.
 @end table
 
+@item moq_msf @var{revision}
+Set the MSF revision of the catalog, @samp{01} or @samp{02}. Default value is
+@samp{02}. With LOC packaging, MSF-02 requires a frame rate on each video
+stream.
+
 @item ca_file @var{path}
 Set the CA bundle used to verify the relay certificate.
 

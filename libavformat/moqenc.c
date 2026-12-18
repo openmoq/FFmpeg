@@ -229,6 +229,7 @@ typedef struct MOQContext {
     int tls_verify;
     int packaging;
     int draft;
+    int msf;
     int audio_fragment_frames;
     int audio_priority;
     int video_priority;
@@ -933,6 +934,12 @@ static av_cold int moq_init(AVFormatContext *s)
                 fr = s->streams[i]->r_frame_rate;
             if (fr.num > 0 && fr.den > 0)
                 trk->frame_rate = fr;
+            else if (ctx->msf == 2 && !moq_is_cmaf(ctx)) {
+                av_log(s, AV_LOG_ERROR, "Stream %d has no frame rate, which "
+                       "an MSF-02 LOC video track requires; set one with -r "
+                       "or use -moq_msf 01\n", i);
+                return AVERROR(EINVAL);
+            }
         }
 
         avpriv_set_pts_info(s->streams[i], 64, 1, MOQ_TIMESCALE);
@@ -979,6 +986,8 @@ static av_cold int moq_init(AVFormatContext *s)
     scfg.namespace_.count    = ctx->ns_count;
     scfg.publish_tracks      = 1;
     scfg.drop_without_demand = 1;
+    scfg.catalog_revision    = ctx->msf == 2 ? MOQ_MSF_REVISION_02
+                                             : MOQ_MSF_REVISION_01;
     if (ctx->initial_group_id != MOQ_GROUP_ID_AUTO) {
         scfg.has_initial_group_id = true;
         if (ctx->initial_group_id == MOQ_GROUP_ID_WALLCLOCK)
@@ -1332,6 +1341,9 @@ static const AVOption options[] = {
         { "16", "draft-16 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 16 }, 0, 0, ENC, .unit = "draft" },
         { "18", "draft-18 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 18 }, 0, 0, ENC, .unit = "draft" },
         { "22", "draft-22 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 22 }, 0, 0, ENC, .unit = "draft" },
+    { "moq_msf", "MSF revision of the published catalog", OFFSET(msf), AV_OPT_TYPE_INT, { .i64 = 2 }, 1, 2, ENC, .unit = "msf" },
+        { "01", "draft-ietf-moq-msf-01, for players that do not read MSF-02 yet", 0, AV_OPT_TYPE_CONST, { .i64 = 1 }, 0, 0, ENC, .unit = "msf" },
+        { "02", "draft-ietf-moq-msf-02", 0, AV_OPT_TYPE_CONST, { .i64 = 2 }, 0, 0, ENC, .unit = "msf" },
     { "moq_packaging", "How media is packaged inside MOQ objects", OFFSET(packaging), AV_OPT_TYPE_INT, { .i64 = MOQ_PKG_LOC }, MOQ_PKG_LOC, MOQ_PKG_CMAF, ENC, .unit = "packaging" },
         { "loc", "Low Overhead Container: the access unit, LOC properties derived from timing", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_LOC }, 0, 0, ENC, .unit = "packaging" },
         { "cmaf", "CMAF chunks: one moof+mdat fragment per object", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_CMAF }, 0, 0, ENC, .unit = "packaging" },
