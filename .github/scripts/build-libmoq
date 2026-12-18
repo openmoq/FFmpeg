@@ -163,14 +163,14 @@ build_libmoq_windows() {
     quiet libmoq cmake --install "$(native "${libmoq_build}")"
 
     # moq5's .pc files are written for Unix linkers. For MSVC they need
-    # MOQ_STATIC, which CMake gives moq-core's consumers but libmoq.pc does
+    # MOQ_STATIC, which CMake gives moq-core's consumers but libmoq5.pc does
     # not (without it the headers declare every function dllimport), vcpkg's
     # names for the OpenSSL libraries, and the Windows system libraries in
     # place of pthread.
     sed -i -e 's/ -lssl -lcrypto/ -llibssl -llibcrypto/' \
         -e 's/ -lpthread/ -lws2_32 -liphlpapi -lcrypt32 -ladvapi32 -luser32 -lbcrypt/' \
         "${libmoq_prefix}"/lib/pkgconfig/*.pc
-    sed -i '/^Cflags:/ s/$/ -DMOQ_STATIC/' "${libmoq_prefix}/lib/pkgconfig/libmoq.pc"
+    sed -i '/^Cflags:/ s/$/ -DMOQ_STATIC/' "${libmoq_prefix}/lib/pkgconfig/libmoq5.pc"
     finish
 }
 
