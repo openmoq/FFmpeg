@@ -3326,6 +3326,10 @@ run starts above the previous one.
 Set the MOQT publisher priority of the audio or video tracks, from 0 to 255.
 Lower values are sent first. Default values are 64 for audio and 128 for
 video, so audio is sent ahead of video when both compete for the connection.
+
+@item moq_force_forward @var{boolean}
+Send media without waiting for the relay to accept the PUBLISH of each track.
+By default this option is set to @code{false}.
 @end table
 
 @var{duration} must be a time duration specification,
