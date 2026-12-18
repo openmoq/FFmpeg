@@ -3288,13 +3288,12 @@ Offer every draft supported by libmoq, newest first, and let the relay choose.
 Offer only that draft. The connection fails if the relay does not support it.
 @end table
 
-@item moq_ca_file @var{path}
+@item ca_file @var{path}
 Set the CA bundle used to verify the relay certificate.
 
-@item moq_insecure @var{boolean}
-Skip verification of the relay certificate. Only enable this for local testing
-with a self-signed certificate. By default this option is set to
-@code{false}.
+@item tls_verify @var{boolean}
+Verify the relay certificate. Only disable this for local testing with a
+self-signed certificate. By default this option is set to @code{true}.
 
 @item moq_drain_timeout @var{duration}
 Set how long to wait at the end for queued media to be sent. If the media is

@@ -26,7 +26,7 @@ examples() {
     local rate='-b:v 2M -maxrate 2M -bufsize 4M'
     local clock="text='%{localtime\:%X.%3N}':x=10:y=10:fontsize=24:fontcolor=white:box=1:boxcolor=black"
     printf 'Examples. Use your relay'"'"'s URL; for one with a self-signed certificate\n'
-    printf 'add -moq_insecure 1 (local tests only).\n\n'
+    printf 'add -tls_verify 0 (local tests only).\n\n'
     case ${platform} in
     windows)
         cat <<EOF
