@@ -24,6 +24,7 @@
 
 #include "network.h"
 #include "os_support.h"
+#include "libavutil/mem.h"
 #include "libavutil/time.h"
 #include "libavutil/random_seed.h"
 #include "url.h"
@@ -425,11 +426,13 @@ typedef struct TLSContext {
     TLSShared tls_shared;
     SSL_CTX *ctx;
     SSL *ssl;
+    int do_shutdown;
     BIO_METHOD* url_bio_method;
     int io_err;
     char error_message[256];
     struct sockaddr_storage dest_addr;
     socklen_t dest_addr_len;
+    int peer_fp_matched;
 } TLSContext;
 
 /**
@@ -483,10 +486,16 @@ static int print_ssl_error(URLContext *h, int ret)
 {
     TLSContext *c = h->priv_data;
     int printed = 0, e, averr = AVERROR(EIO);
+    int err = SSL_get_error(c->ssl, ret);
     if (h->flags & AVIO_FLAG_NONBLOCK) {
-        int err = SSL_get_error(c->ssl, ret);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
             return AVERROR(EAGAIN);
+    }
+    switch (err) {
+    case SSL_ERROR_SSL:
+    case SSL_ERROR_SYSCALL:
+        c->do_shutdown = 0;
+        break;
     }
     while ((e = ERR_get_error()) != 0) {
         av_log(h, AV_LOG_ERROR, "%s\n", ERR_error_string(e, NULL));
@@ -506,14 +515,22 @@ static int print_ssl_error(URLContext *h, int ret)
 static int tls_close(URLContext *h)
 {
     TLSContext *c = h->priv_data;
+    TLSShared *s = &c->tls_shared;
+    URLContext *uc = s->is_dtls ? s->udp : s->tcp;
     if (c->ssl) {
-        SSL_shutdown(c->ssl);
+        if (c->do_shutdown) {
+            if (uc) {
+                uc->flags &= ~AVIO_FLAG_NONBLOCK;
+                uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
+            }
+            SSL_shutdown(c->ssl);
+        }
         SSL_free(c->ssl);
     }
     if (c->ctx)
         SSL_CTX_free(c->ctx);
-    if (!c->tls_shared.external_sock)
-        ffurl_closep(c->tls_shared.is_dtls ? &c->tls_shared.udp : &c->tls_shared.tcp);
+    if (!s->external_sock)
+        ffurl_closep(s->is_dtls ? &s->udp : &s->tcp);
     if (c->url_bio_method)
         BIO_meth_free(c->url_bio_method);
     return 0;
@@ -572,8 +589,9 @@ static int url_bio_bwrite(BIO *b, const char *buf, int len)
         return ret;
     BIO_clear_retry_flags(b);
     if (ret == AVERROR_EXIT)
-        return 0;
-    if (ret == AVERROR(EAGAIN))
+        /* Don't return 0: that signals success and silently drops the data. */
+        c->io_err = ret;
+    else if (ret == AVERROR(EAGAIN))
         BIO_set_retry_write(b);
     else
         c->io_err = ret;
@@ -649,9 +667,11 @@ static int dtls_handshake(URLContext *h)
             goto end;
         }
 
+        ERR_clear_error();
         ret = SSL_do_handshake(c->ssl);
         if (ret == 1) {
             av_log(c, AV_LOG_TRACE, "Handshake success\n");
+            c->do_shutdown = 1;
             break;
         }
         err = SSL_get_error(c->ssl, ret);
@@ -684,6 +704,12 @@ static int dtls_handshake(URLContext *h)
     if (SSL_is_init_finished(c->ssl) != TLS_ST_OK)
         goto end;
 
+    if (c->tls_shared.peer_fp && !c->peer_fp_matched) {
+        av_log(h, AV_LOG_ERROR, "No peer certificate for fingerprint verification\n");
+        ret = AVERROR(EIO);
+        goto end;
+    }
+
     ret = 0;
 end:
     if (!(h->flags & AVIO_FLAG_NONBLOCK))
@@ -708,6 +734,14 @@ static av_cold int openssl_init_ca_key_cert(URLContext *h)
             av_log(h, AV_LOG_WARNING, "Failure setting default verify locations: %s\n",
                 openssl_get_error(c));
         }
+#if defined(_WIN32) && !defined(OPENSSL_NO_WINSTORE) && \
+    OPENSSL_VERSION_NUMBER >= 0x30200000L /* OpenSSL 3.2 */
+        // Windows has no default CA directory, so also trust its ROOT system store
+        if (!SSL_CTX_load_verify_store(c->ctx, "org.openssl.winstore://")) {
+            av_log(h, AV_LOG_WARNING, "Failure registering the Windows certificate store: %s\n",
+                openssl_get_error(c));
+        }
+#endif
     }
 
     if (s->cert_file) {
@@ -775,6 +809,32 @@ fail:
     return ret;
 }
 
+/* Return value: 1 success, 0 fail. */
+static int openssl_verify_fingerprint(int preverify_ok, X509_STORE_CTX *ctx)
+{
+    int ret = 0;
+    char* fingerprint = NULL;
+    SSL *ssl = X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    TLSContext *c = SSL_get_ex_data(ssl, 0);
+    X509 *cert = X509_STORE_CTX_get0_cert(ctx);
+
+    if (c->tls_shared.verify && !preverify_ok)
+        return 0;
+
+    ret = x509_fingerprint(cert, &fingerprint);
+    if (ret < 0) {
+        ret = 0;
+        goto end;
+    }
+
+    ret = av_strcasecmp(c->tls_shared.peer_fp, fingerprint) ? 0 : 1;
+    c->peer_fp_matched = ret;
+
+end:
+    av_freep(&fingerprint);
+    return ret;
+}
+
 static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
 {
     TLSContext *c = h->priv_data;
@@ -812,8 +872,9 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
     ret = openssl_init_ca_key_cert(h);
     if (ret < 0) goto fail;
 
-    if (s->verify)
-        SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    if (s->verify || s->peer_fp)
+        SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                           s->peer_fp ? openssl_verify_fingerprint : NULL);
 
     if (s->is_dtls && s->use_srtp) {
         /**
@@ -835,7 +896,11 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
         ret = AVERROR(EIO);
         goto fail;
     }
-    SSL_set_ex_data(c->ssl, 0, c);
+    if (!SSL_set_ex_data(c->ssl, 0, c)) {
+        av_log(h, AV_LOG_ERROR, "Failed to set SSL ex_data: %s\n", openssl_get_error(c));
+        ret = AVERROR_EXTERNAL;
+        goto fail;
+    }
     SSL_CTX_set_info_callback(c->ctx, openssl_info_callback);
 
     if (s->is_dtls) {
@@ -907,6 +972,7 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
         }
         av_log(c, AV_LOG_VERBOSE, "Setup ok, MTU=%d\n", c->tls_shared.mtu);
     } else {
+        ERR_clear_error();
         ret = s->listen ? SSL_accept(c->ssl) : SSL_connect(c->ssl);
         if (ret == 0) {
             av_log(h, AV_LOG_ERROR, "Unable to negotiate TLS/SSL session\n");
@@ -914,6 +980,12 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
             goto fail;
         } else if (ret < 0) {
             ret = print_ssl_error(h, ret);
+            goto fail;
+        }
+        c->do_shutdown = 1;
+        if (s->peer_fp && !c->peer_fp_matched) {
+            av_log(h, AV_LOG_ERROR, "No peer certificate for fingerprint verification\n");
+            ret = AVERROR(EIO);
             goto fail;
         }
     }
@@ -941,6 +1013,7 @@ static int tls_read(URLContext *h, uint8_t *buf, int size)
     // Set or clear the AVIO_FLAG_NONBLOCK on the underlying socket
     uc->flags &= ~AVIO_FLAG_NONBLOCK;
     uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
+    ERR_clear_error();
     ret = SSL_read(c->ssl, buf, size);
     if (ret > 0)
         return ret;
@@ -965,6 +1038,7 @@ static int tls_write(URLContext *h, const uint8_t *buf, int size)
         size = FFMIN(size, mtu_size);
     }
 
+    ERR_clear_error();
     ret = SSL_write(c->ssl, buf, size);
     if (ret > 0)
         return ret;

@@ -37,6 +37,7 @@ typedef void ID3D11Device;
 #include "hwconfig.h"
 
 #include "avcodec.h"
+#include "dts_gen.h"
 
 #define MAX_REGISTERED_FRAMES 64
 
@@ -191,13 +192,12 @@ typedef struct NvencContext
     AVFifo *unused_surface_queue;
     AVFifo *output_surface_queue;
     AVFifo *output_surface_ready_queue;
-    AVFifo *timestamp_list;
-    // This is for DTS calculating, reset after flush
-    uint64_t output_frame_num;
-    int64_t initial_delay_time;
+
+    FFDTSGen dts_gen;
 
     NV_ENC_SEI_PAYLOAD *sei_data;
     int sei_data_size;
+    int sei_size_warned; ///< a SEI was dropped by nvenc_hevc_sei_size_check()
 
     struct {
         void *ptr;
@@ -276,6 +276,7 @@ typedef struct NvencContext
     int cbr_padding;
     int multiview, multiview_supported;
     int display_sei_sent;
+    int reorder_delay;
 } NvencContext;
 
 int ff_nvenc_encode_init(AVCodecContext *avctx);

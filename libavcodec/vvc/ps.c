@@ -26,12 +26,21 @@
 #include "libavcodec/cbs_h266.h"
 #include "libavcodec/decode.h"
 #include "libavcodec/h2645data.h"
+#include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
 #include "data.h"
 #include "ps.h"
 #include "dec.h"
+
+static enum AVPixelFormat chroma_idc_formats[][4] = {
+    {  AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV420P,  AV_PIX_FMT_YUV422P,    AV_PIX_FMT_YUV444P },
+    { AV_PIX_FMT_GRAY10, AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10 },
+    { AV_PIX_FMT_GRAY12, AV_PIX_FMT_YUV420P12, AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12 },
+    { AV_PIX_FMT_GRAY14, AV_PIX_FMT_YUV420P14, AV_PIX_FMT_YUV422P14, AV_PIX_FMT_YUV444P14 },
+    { AV_PIX_FMT_GRAY16, AV_PIX_FMT_YUV420P16, AV_PIX_FMT_YUV422P16, AV_PIX_FMT_YUV444P16 },
+};
 
 static int sps_map_pixel_format(VVCSPS *sps, void *log_ctx)
 {
@@ -40,26 +49,19 @@ static int sps_map_pixel_format(VVCSPS *sps, void *log_ctx)
 
     switch (sps->bit_depth) {
     case 8:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY8;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P;
-       break;
     case 10:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY10;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P10;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P10;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P10;
-        break;
     case 12:
-        if (r->sps_chroma_format_idc == 0) sps->pix_fmt = AV_PIX_FMT_GRAY12;
-        if (r->sps_chroma_format_idc == 1) sps->pix_fmt = AV_PIX_FMT_YUV420P12;
-        if (r->sps_chroma_format_idc == 2) sps->pix_fmt = AV_PIX_FMT_YUV422P12;
-        if (r->sps_chroma_format_idc == 3) sps->pix_fmt = AV_PIX_FMT_YUV444P12;
+    case 14:
+    case 16:
+    {
+        enum AVPixelFormat *formats = chroma_idc_formats[sps->r->sps_bitdepth_minus8 >> 1];
+        sps->pix_fmt = formats[sps->r->sps_chroma_format_idc];
         break;
+    }
+
     default:
         av_log(log_ctx, AV_LOG_ERROR,
-               "The following bit-depths are currently specified: 8, 10, 12 bits, "
+               "The following bit-depths are currently specified: 8, 10, 12, 14, 16 bits, "
                "chroma_format_idc is %d, depth is %d\n",
                r->sps_chroma_format_idc, sps->bit_depth);
         return AVERROR_INVALIDDATA;
@@ -97,7 +99,7 @@ static int sps_chroma_qp_table(VVCSPS *sps)
 
     for (int i = 0; i < num_qp_tables; i++) {
         int num_points_in_qp_table;
-        int8_t qp_in[VVC_MAX_POINTS_IN_QP_TABLE], qp_out[VVC_MAX_POINTS_IN_QP_TABLE];
+        int8_t qp_in[VVC_MAX_POINTS_IN_QP_TABLE + 1], qp_out[VVC_MAX_POINTS_IN_QP_TABLE + 1];
         unsigned int delta_qp_in[VVC_MAX_POINTS_IN_QP_TABLE];
         int off = sps->qp_bd_offset;
 
@@ -438,28 +440,27 @@ static int pps_single_slice_picture(VVCPPS *pps, int *off)
     return 0;
 }
 
+static int tile_at_or_after(const uint16_t *bd, const int num_tiles, const int ctb_pos)
+{
+    int tile = 0;
+
+    while (tile < num_tiles && bd[tile] < ctb_pos)
+        tile++;
+
+    return tile;
+}
+
 static void subpic_tiles(int *tile_x, int *tile_y, int *tile_x_end, int *tile_y_end,
     const VVCSPS *sps, const VVCPPS *pps,  const int i)
 {
+    const H266RawPPS *r = pps->r;
     const int rx = sps->r->sps_subpic_ctu_top_left_x[i];
     const int ry = sps->r->sps_subpic_ctu_top_left_y[i];
 
-    *tile_x = *tile_y = 0;
-
-    while (pps->col_bd[*tile_x] < rx)
-        (*tile_x)++;
-
-    while (pps->row_bd[*tile_y] < ry)
-        (*tile_y)++;
-
-    *tile_x_end = (*tile_x);
-    *tile_y_end = (*tile_y);
-
-    while (pps->col_bd[*tile_x_end] < rx + sps->r->sps_subpic_width_minus1[i] + 1)
-        (*tile_x_end)++;
-
-    while (pps->row_bd[*tile_y_end] < ry + sps->r->sps_subpic_height_minus1[i] + 1)
-        (*tile_y_end)++;
+    *tile_x     = tile_at_or_after(pps->col_bd, r->num_tile_columns, rx);
+    *tile_y     = tile_at_or_after(pps->row_bd, r->num_tile_rows,    ry);
+    *tile_x_end = tile_at_or_after(pps->col_bd, r->num_tile_columns, rx + sps->r->sps_subpic_width_minus1[i] + 1);
+    *tile_y_end = tile_at_or_after(pps->row_bd, r->num_tile_rows,    ry + sps->r->sps_subpic_height_minus1[i] + 1);
 }
 
 static int pps_subpic_less_than_one_tile_slice(VVCPPS *pps, const VVCSPS *sps, const int i, const int tx, const int ty, int *off)
@@ -759,6 +760,12 @@ static int decode_ps(VVCParamSets *ps, AVCodecContext *c, const SliceContext *sc
     if (!rsps)
         return AVERROR_INVALIDDATA;
 
+    ret = av_image_check_size2(rpps->pps_pic_width_in_luma_samples,
+                               rpps->pps_pic_height_in_luma_samples,
+                               c->max_pixels, AV_PIX_FMT_NONE, 0, c);
+    if (ret < 0)
+        return ret;
+
     ret = decode_sps(ps, c, rsps, is_clvss);
     if (ret < 0)
         return ret;
@@ -829,10 +836,10 @@ static int ph_compute_poc(const H266RawPictureHeader *ph, const H266RawSPS *sps,
 }
 
 static av_always_inline uint16_t lmcs_derive_lut_sample(uint16_t sample,
-    uint16_t *pivot1, uint16_t *pivot2, uint16_t *scale_coeff, const int idx, const int max)
+    uint32_t *pivot1, uint32_t *pivot2, uint16_t *scale_coeff, const int idx, const int max)
 {
     const int lut_sample =
-        pivot1[idx] + ((scale_coeff[idx] * (sample - pivot2[idx]) + (1<< 10)) >> 11);
+        pivot1[idx] + (((int64_t)scale_coeff[idx] * (sample - (int)pivot2[idx]) + (1<< 10)) >> 11);
     return av_clip(lut_sample, 0, max - 1);
 }
 
@@ -845,7 +852,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
     const int shift     = av_log2(org_cw);
     const int off       = 1 << (shift - 1);
     int cw[LMCS_MAX_BIN_SIZE];
-    uint16_t input_pivot[LMCS_MAX_BIN_SIZE];
+    uint32_t input_pivot[LMCS_MAX_BIN_SIZE];
     uint16_t scale_coeff[LMCS_MAX_BIN_SIZE];
     uint16_t inv_scale_coeff[LMCS_MAX_BIN_SIZE];
     int i, delta_crs, sum_cw = 0;
@@ -890,7 +897,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
     }
 
     //derive lmcs_fwd_lut
-    for (uint16_t sample = 0; sample < max; sample++) {
+    for (int sample = 0; sample < max; sample++) {
         const int idx_y = sample >> shift;
         const uint16_t fwd_sample = lmcs_derive_lut_sample(sample, lmcs->pivot,
             input_pivot, scale_coeff, idx_y, max);
@@ -903,7 +910,7 @@ static int lmcs_derive_lut(VVCLMCS *lmcs, const H266RawAPS *rlmcs, const H266Raw
 
     //derive lmcs_inv_lut
     i = lmcs->min_bin_idx;
-    for (uint16_t sample = 0; sample < max; sample++) {
+    for (int sample = 0; sample < max; sample++) {
         uint16_t inv_sample;
         while (i <= lmcs->max_bin_idx && sample >= lmcs->pivot[i + 1])
             i++;
@@ -928,7 +935,7 @@ static int ph_max_num_subblock_merge_cand(const H266RawSPS *sps, const H266RawPi
     return sps->sps_sbtmvp_enabled_flag && ph->ph_temporal_mvp_enabled_flag;
 }
 
-static int ph_vb_pos(uint16_t *vbs, uint8_t *num_vbs, const uint16_t *pos_minus_1, const uint8_t num_pos, uint16_t max, const int ctb_size_y)
+static int ph_vb_pos(uint16_t *vbs, uint8_t *num_vbs, const uint16_t *pos_minus_1, const uint8_t num_pos, int max, const int ctb_size_y)
 {
     max = FF_CEIL_RSHIFT(max, 3) - 2;
     for (int i = 0; i < num_pos; i++) {
@@ -1374,6 +1381,8 @@ static int sh_slice_address(VVCSH *sh, const H266RawSPS *sps, const VVCPPS *pps)
         int pic_level_slice_idx = slice_address;
         for (int j = 0; j < sh->r->curr_subpic_idx; j++)
             pic_level_slice_idx += pps->r->num_slices_in_subpic[j];
+        if (pic_level_slice_idx > pps->r->pps_num_slices_in_pic_minus1)
+            return AVERROR_INVALIDDATA;
         sh->ctb_addr_in_curr_slice = pps->ctb_addr_in_slice + pps->slice_start_offset[pic_level_slice_idx];
         sh->num_ctus_in_curr_slice = pps->num_ctus_in_slice[pic_level_slice_idx];
     } else {
@@ -1470,7 +1479,8 @@ static void sh_partition_constraints(VVCSH *sh, const H266RawSPS *sps, const H26
 static int sh_entry_points(VVCSH *sh, const H266RawSPS *sps, const VVCPPS *pps)
 {
     if (sps->sps_entry_point_offsets_present_flag) {
-        for (int i = 1, j = 0; i < sh->num_ctus_in_curr_slice; i++) {
+        int j = 0;
+        for (int i = 1; i < sh->num_ctus_in_curr_slice; i++) {
             const int pre_ctb_addr_x = sh->ctb_addr_in_curr_slice[i - 1] % pps->ctb_width;
             const int pre_ctb_addr_y = sh->ctb_addr_in_curr_slice[i - 1] / pps->ctb_width;
             const int ctb_addr_x     = sh->ctb_addr_in_curr_slice[i] % pps->ctb_width;
@@ -1483,6 +1493,8 @@ static int sh_entry_points(VVCSH *sh, const H266RawSPS *sps, const VVCPPS *pps)
                 sh->entry_point_start_ctu[j++] = i;
             }
         }
+        if (j != sh->r->num_entry_points)
+            return AVERROR_INVALIDDATA;
     }
 
     return 0;

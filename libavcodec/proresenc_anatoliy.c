@@ -56,13 +56,6 @@ static const int qp_start_table[] = {  8, 3, 2, 1, 1, 1};
 static const int qp_end_table[]   = { 13, 9, 6, 6, 5, 4};
 static const int bitrate_table[]  = { 1000, 2100, 3500, 5400, 7000, 10000};
 
-static const int valid_primaries[]  = { AVCOL_PRI_RESERVED0, AVCOL_PRI_BT709, AVCOL_PRI_UNSPECIFIED, AVCOL_PRI_BT470BG,
-                                        AVCOL_PRI_SMPTE170M, AVCOL_PRI_BT2020, AVCOL_PRI_SMPTE431, AVCOL_PRI_SMPTE432, INT_MAX };
-static const int valid_trc[]        = { AVCOL_TRC_RESERVED0, AVCOL_TRC_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_TRC_SMPTE2084,
-                                        AVCOL_TRC_ARIB_STD_B67, INT_MAX };
-static const int valid_colorspace[] = { AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_SMPTE170M,
-                                        AVCOL_SPC_BT2020_NCL, INT_MAX };
-
 static const uint8_t QMAT_LUMA[6][64] = {
     {
          4,  7,  9, 11, 13, 14, 15, 63,
@@ -198,35 +191,6 @@ typedef struct {
 
     char *vendor;
 } ProresContext;
-
-/**
- * Check if a value is in the list. If not, return the default value
- *
- * @param ctx                Context for the log msg
- * @param val_name           Name of the checked value, for log msg
- * @param array_valid_values Array of valid int, ended with INT_MAX
- * @param default_value      Value return if checked value is not in the array
- * @return                   Value or default_value.
- */
-static int int_from_list_or_default(void *ctx, const char *val_name, int val,
-                                    const int *array_valid_values, int default_value)
-{
-    int i = 0;
-
-    while (1) {
-        int ref_val = array_valid_values[i];
-        if (ref_val == INT_MAX)
-            break;
-        if (val == ref_val)
-            return val;
-        i++;
-    }
-    /* val is not a valid value */
-    av_log(ctx, AV_LOG_DEBUG,
-           "%s %d are not supported. Set to default value : %d\n",
-           val_name, val, default_value);
-    return default_value;
-}
 
 static void encode_vlc_codeword(PutBitContext *pb, unsigned codebook, int val)
 {
@@ -480,13 +444,14 @@ static av_always_inline int encode_alpha_slice_data(AVCodecContext *avctx, int8_
     }
 }
 
-static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, unsigned y,
-                                               unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+static inline void subimage_with_fill_template(const uint16_t *src, int x, int y,
+                                               ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
                                                unsigned dst_width, unsigned dst_height, int is_alpha_plane,
                                                int is_interlaced, int is_top_field)
 {
     int box_width = FFMIN(width - x, dst_width);
-    int i, j, src_stride, box_height;
+    int i, j, box_height;
+    ptrdiff_t src_stride;
     uint16_t last_pix, *last_line;
 
     if (!is_interlaced) {
@@ -496,7 +461,7 @@ static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, 
     } else {
         src_stride = stride; /* 2 lines stride */
         src += y * src_stride + x;
-        box_height = FFMIN(height/2 - y, dst_height);
+        box_height = FFMIN((height + is_top_field) / 2 - y, dst_height);
         if (!is_top_field)
             src += stride >> 1;
     }
@@ -529,7 +494,7 @@ static inline void subimage_with_fill_template(const uint16_t *src, unsigned x, 
 }
 
 static void subimage_with_fill(const uint16_t *src, unsigned x, unsigned y,
-        unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+        ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
         unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
     subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 0, is_interlaced, is_top_field);
@@ -537,7 +502,7 @@ static void subimage_with_fill(const uint16_t *src, unsigned x, unsigned y,
 
 /* reorganize alpha data and convert 10b -> 16b */
 static void subimage_alpha_with_fill(const uint16_t *src, unsigned x, unsigned y,
-                               unsigned stride, unsigned width, unsigned height, uint16_t *dst,
+                               ptrdiff_t stride, unsigned width, unsigned height, uint16_t *dst,
                                unsigned dst_width, unsigned dst_height, int is_interlaced, int is_top_field)
 {
     subimage_with_fill_template(src, x, y, stride, width, height, dst, dst_width, dst_height, 1, is_interlaced, is_top_field);
@@ -673,6 +638,7 @@ static int prores_encode_picture(AVCodecContext *avctx, const AVFrame *pic,
     int slice_per_line = 0, rem = mb_width;
 
     if (!ctx->is_interlaced) { /* progressive encoding */
+        picture_height = avctx->height;
         mb_height = (avctx->height + 15) >> 4;
         unsafe_mb_height_limit = mb_height;
     } else {
@@ -701,7 +667,7 @@ static int prores_encode_picture(AVCodecContext *avctx, const AVFrame *pic,
             while (mb_width - mb_x < slice_mb_count)
                 slice_mb_count >>= 1;
 
-            unsafe_bot = (avctx->height & 0xf) && (mb_y == unsafe_mb_height_limit - 1);
+            unsafe_bot = (picture_height & 0xf) && (mb_y == unsafe_mb_height_limit - 1);
             unsafe_right = (avctx->width & 0xf) && (mb_x + slice_mb_count == mb_width);
 
             sl_size = encode_slice(avctx, pic, mb_x, mb_y, slice_mb_count,
@@ -729,11 +695,14 @@ static int prores_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                                const AVFrame *pict, int *got_packet)
 {
     ProresContext *ctx = avctx->priv_data;
+    enum AVColorPrimaries color_primaries = pict->color_primaries;
+    enum AVColorTransferCharacteristic color_trc = pict->color_trc;
+    enum AVColorSpace colorspace = pict->colorspace;
     int header_size = 148;
     uint8_t *buf;
     int compress_frame_size, pic_size, ret, is_top_field_first = 0;
     uint8_t frame_flags;
-    int frame_size = FFALIGN(avctx->width, 16) * FFALIGN(avctx->height, 16)*16 + 500 + FF_INPUT_BUFFER_MIN_SIZE; //FIXME choose tighter limit
+    int64_t frame_size = (int64_t)FFALIGN(avctx->width, 16) * FFALIGN(avctx->height, 16)*16 + 500 + FF_INPUT_BUFFER_MIN_SIZE; //FIXME choose tighter limit
 
 
     if ((ret = ff_alloc_packet(avctx, pkt, frame_size + FF_INPUT_BUFFER_MIN_SIZE)) < 0)
@@ -768,13 +737,10 @@ static int prores_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     }
     *buf++ = frame_flags;
     *buf++ = 0; /* reserved */
-    /* only write color properties, if valid value. set to unspecified otherwise */
-    *buf++ = int_from_list_or_default(avctx, "frame color primaries",
-                                      pict->color_primaries, valid_primaries, 0);
-    *buf++ = int_from_list_or_default(avctx, "frame color trc",
-                                      pict->color_trc, valid_trc, 0);
-    *buf++ = int_from_list_or_default(avctx, "frame colorspace",
-                                      pict->colorspace, valid_colorspace, 0);
+    ff_mov_csp_translate(&color_primaries, &color_trc, &colorspace, 1);
+    *buf++ = color_primaries;
+    *buf++ = color_trc;
+    *buf++ = colorspace;
     *buf++ = ctx->need_alpha ? 0x2 /* 16-bit alpha */ : 0;
     *buf++ = 0; /* reserved */
     *buf++ = 3; /* luma and chroma matrix present */
@@ -884,7 +850,7 @@ static av_cold int prores_encode_init(AVCodecContext *avctx)
 
     if (avctx->profile < AV_PROFILE_PRORES_4444) { /* 422 versions */
         ctx->is_422 = 1;
-        if ((avctx->height & 0xf) || (avctx->width & 0xf)) {
+        if ((avctx->height & (ctx->is_interlaced ? 0x1f : 0xf)) || (avctx->width & 0xf)) {
             ctx->fill_y = av_malloc(4 * (DEFAULT_SLICE_MB_WIDTH << 8));
             if (!ctx->fill_y)
                 return AVERROR(ENOMEM);
@@ -893,7 +859,7 @@ static av_cold int prores_encode_init(AVCodecContext *avctx)
         }
     } else { /* 444 */
         ctx->is_422 = 0;
-        if ((avctx->height & 0xf) || (avctx->width & 0xf)) {
+        if ((avctx->height & (ctx->is_interlaced ? 0x1f : 0xf)) || (avctx->width & 0xf)) {
             ctx->fill_y = av_malloc(3 * (DEFAULT_SLICE_MB_WIDTH << 9));
             if (!ctx->fill_y)
                 return AVERROR(ENOMEM);

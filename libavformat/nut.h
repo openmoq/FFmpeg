@@ -64,7 +64,7 @@ typedef struct Syncpoint {
 
 typedef struct FrameCode {
     uint16_t flags;
-    uint8_t  stream_id;
+    int      stream_id;
     uint16_t size_mul;
     uint16_t size_lsb;
     int16_t  pts_delta;
@@ -103,6 +103,9 @@ typedef struct NUTContext {
     unsigned int time_base_count;
     int64_t last_syncpoint_pos;
     int64_t last_resync_pos;
+    int64_t read_pos;            // demuxer: where reading stopped with the state valid for continuing there, or -1
+    int resync_pending;          // demuxer: resynchronize from the current position on the next read (after avformat_flush())
+    uint64_t resync_state;       // demuxer: last bytes seen while resync_pending
     int header_count;
     AVRational *time_base;
     struct AVTreeNode *syncpoints;

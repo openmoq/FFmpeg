@@ -23,6 +23,7 @@
 #include "libavutil/avassert.h"
 #include "libavutil/bprint.h"
 #include "libavutil/mem.h"
+#include "libavutil/thread.h"
 #include "libavutil/tree.h"
 #include "libswscale/graph.h"
 #include "libswscale/ops.h"
@@ -170,8 +171,13 @@ static int aarch64_op_impl_cmp(const void *a, const void *b)
 }
 
 /*********************************************************************/
+struct EnumPriv {
+    struct AVTreeNode *root;
+    AVMutex lock;
+};
+
 /* Insert the SwsAArch64OpImplParams structure into the AVTreeNode. */
-static int aarch64_collect_op(const SwsAArch64OpImplParams *params, struct AVTreeNode **root)
+static int aarch64_collect_op(const SwsAArch64OpImplParams *params, struct EnumPriv *s)
 {
     int ret = 0;
 
@@ -181,7 +187,9 @@ static int aarch64_collect_op(const SwsAArch64OpImplParams *params, struct AVTre
         ret = AVERROR(ENOMEM);
         goto error;
     }
-    av_tree_insert(root, copy, aarch64_op_impl_cmp, &node);
+    ff_mutex_lock(&s->lock);
+    av_tree_insert(&s->root, copy, aarch64_op_impl_cmp, &node);
+    ff_mutex_unlock(&s->lock);
     if (!node)
         copy = NULL;
 
@@ -194,29 +202,40 @@ error:
 static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
                                SwsCompiledOp *out)
 {
-    struct AVTreeNode **root = (struct AVTreeNode **) ctx->opaque;
+    struct EnumPriv *s = ctx->opaque;
     int ret;
 
-    /* Use at most two full vregs during the widest precision section */
-    int block_size = (ff_sws_op_list_max_size(ops) == 4) ? 8 : 16;
+    SwsUOpList *uops = ff_sws_uop_list_alloc();
+    if (!uops)
+        return AVERROR(ENOMEM);
 
-    for (int i = 0; i < ops->num_ops; i++) {
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_ADD;
+    if (!(ctx->flags & SWS_BITEXACT))
+        flags |= SWS_UOP_FLAG_FMA;
+    ret = ff_sws_ops_translate(ctx, ops, flags, uops);
+    if (ret == AVERROR(ENOTSUP)) {
+        ret = 0;
+        goto end;
+    }
+    if (ret < 0)
+        goto end;
+
+    /* Use at most two full vregs during the widest precision section */
+    int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
+
+    for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64OpImplParams params = { 0 };
-        ret = convert_to_aarch64_impl(ctx, ops, i, block_size, &params);
-        if (ret == AVERROR(ENOTSUP))
-            continue;
+        convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
+        ret = aarch64_collect_op(&params, s);
         if (ret < 0)
             goto end;
-        ret = aarch64_collect_op(&params, root);
-        if (ret < 0)
-            goto end;
-        if (params.uop == SWS_UOP_LINEAR_FMA) {
+        if (params.uop == SWS_UOP_LINEAR_FMA && params.type == SWS_PIXEL_F32) {
             /**
              * Generate both sets of linear op functions that do use
              * and do not use fmla (selected by SWS_BITEXACT).
              */
             params.uop = SWS_UOP_LINEAR;
-            ret = aarch64_collect_op(&params, root);
+            ret = aarch64_collect_op(&params, s);
             if (ret < 0)
                 goto end;
         }
@@ -226,6 +245,7 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     ret = 0;
 
 end:
+    ff_sws_uop_list_free(&uops);
     return ret;
 }
 
@@ -286,6 +306,7 @@ static const char op_type_names[SWS_UOP_TYPE_NB][16] = {
     [SWS_UOP_TO_F32        ] = "to_f32",
     [SWS_UOP_EXPAND_PAIR   ] = "expand_pair",
     [SWS_UOP_EXPAND_QUAD   ] = "expand_quad",
+    [SWS_UOP_ADD           ] = "add",
     [SWS_UOP_MIN           ] = "min",
     [SWS_UOP_MAX           ] = "max",
     [SWS_UOP_SCALE         ] = "scale",
@@ -324,6 +345,7 @@ static const char uop_types[SWS_UOP_TYPE_NB][32] = {
     [SWS_UOP_TO_F32        ] = "SWS_UOP_TO_F32",
     [SWS_UOP_EXPAND_PAIR   ] = "SWS_UOP_EXPAND_PAIR",
     [SWS_UOP_EXPAND_QUAD   ] = "SWS_UOP_EXPAND_QUAD",
+    [SWS_UOP_ADD           ] = "SWS_UOP_ADD",
     [SWS_UOP_MIN           ] = "SWS_UOP_MIN",
     [SWS_UOP_MAX           ] = "SWS_UOP_MAX",
     [SWS_UOP_SCALE         ] = "SWS_UOP_SCALE",
@@ -442,12 +464,15 @@ static int print_op(void *opaque, void *elem)
 /*********************************************************************/
 int main(int argc, char *argv[])
 {
-    struct AVTreeNode *root = NULL;
+    struct EnumPriv s = { 0 };
     int ret = 1;
 
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+
+    if (ff_mutex_init(&s.lock, NULL))
+        return 1;
 
     SwsContext *ctx = sws_alloc_context();
     if (!ctx)
@@ -458,10 +483,22 @@ int main(int argc, char *argv[])
         goto fail;
 
     graph->ctx = ctx;
-    ctx->opaque = &root;
+    ctx->opaque = &s;
+    ctx->threads = 0; /* use slice threading to speed up tree building */
 
-    ret = ff_sws_enum_op_lists(ctx, graph, NULL, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE,
-                               register_op);
+    static const SwsFlags flags_list[] = {
+        0,
+        SWS_ACCURATE_RND,   /* may insert extra 1x1 dither ops (for accurate rounding) */
+        SWS_BITEXACT,       /* prevents some FMA optimizations */
+        SWS_ACCURATE_RND | SWS_BITEXACT,
+    };
+    for (int i = 0; i < FF_ARRAY_ELEMS(flags_list); i++) {
+        ctx->flags = flags_list[i];
+        ret = ff_sws_enum_op_lists(ctx, graph, NULL, AV_PIX_FMT_NONE,
+                                   AV_PIX_FMT_NONE, register_op);
+        if (ret < 0)
+            break;
+    }
 
     /**
      * Generate a C file with all the unique function parameter entries
@@ -472,12 +509,13 @@ int main(int argc, char *argv[])
     printf(" * To regenerate, run: make fate-sws-ops-entries-aarch64 GEN=1\n");
     printf(" */\n");
     printf("\n");
-    av_tree_enumerate(root, stdout, NULL, print_op);
+    av_tree_enumerate(s.root, stdout, NULL, print_op);
 
     ff_sws_graph_free(&graph);
 
 fail:
-    av_tree_destroy(root);
+    av_tree_destroy(s.root);
     sws_free_context(&ctx);
+    ff_mutex_destroy(&s.lock);
     return ret;
 }

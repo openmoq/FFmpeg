@@ -1315,10 +1315,13 @@ static void derive_mmvd(const VVCLocalContext *lc, MvField *mvf, const Mv *mmvd_
         mvf->mv[0].y += mmvd[0].y;
         mvf->mv[1].x += mmvd[1].x;
         mvf->mv[1].y += mmvd[1].y;
+        ff_vvc_clip_mv(&mvf->mv[0]);
+        ff_vvc_clip_mv(&mvf->mv[1]);
     } else {
         const int idx = mvf->pred_flag - PF_L0;
         mvf->mv[idx].x += mmvd_offset->x;
         mvf->mv[idx].y += mmvd_offset->y;
+        ff_vvc_clip_mv(&mvf->mv[idx]);
     }
 
 }
@@ -1616,6 +1619,7 @@ static void mvp_add_difference(MotionInfo *mi, const int num_cp_mv,
                 const Mv *mvd = &mvds[i][j];
                 mi->mv[i][j].x += mvd->x * (1 << amvr_shift);
                 mi->mv[i][j].y += mvd->y * (1 << amvr_shift);
+                ff_vvc_wrap_mv(&mi->mv[i][j]);
             }
         }
     }
@@ -2068,7 +2072,8 @@ static int palette_subblock_data(VVCLocalContext *lc,
                     const int coeff = ff_vvc_palette_escape_val(lc, (1 << sps->bit_depth) - 1);
                     if (coeff < 0)
                         return AVERROR_INVALIDDATA;
-                    const int pixel = av_clip_intp2(RSHIFT(coeff * scale, 6), sps->bit_depth);
+                    const int pixel = av_clip64(RSHIFT((int64_t) coeff * scale, 6), 0,
+                                                (1LL << sps->bit_depth) - 1);
                     PALETTE_SET_PIXEL(xc, yc, pixel);
                 } else {
                     PALETTE_SET_PIXEL(xc, yc, plt->entries[v]);
@@ -2732,27 +2737,66 @@ static int has_inter_luma(const CodingUnit *cu)
     return cu->pred_mode != MODE_INTRA && cu->pred_mode != MODE_PLT && cu->tree_type != DUAL_TREE_CHROMA;
 }
 
-static int pred_get_y(const VVCLocalContext *lc, const int y0, const Mv *mv, const int height)
+static int pred_get_y(const VVCLocalContext *lc, const VVCRefPic *refp,
+                      const int y0, const Mv *mv, const int height, const int c_idx)
 {
-    const VVCPPS *pps = lc->fc->ps.pps;
-    const int idx     = lc->sc->sh.r->curr_subpic_idx;
-    const int top     = pps->subpic_y[idx];
-    const int bottom  = top + pps->subpic_height[idx];
+    const VVCFrame *ref = refp->ref;
+    const VVCPPS *pps;
+    int idx, top, bottom;
+    int64_t y;
 
-    return av_clip(y0 + (mv->y >> 4) + height, top, bottom);
+    if (!ref)
+        return -1;
+
+    pps    = ref->pps;
+    idx    = lc->sc->sh.r->curr_subpic_idx;
+    top    = idx <= ref->sps->r->sps_num_subpics_minus1 ? pps->subpic_y[idx] : 0;
+    bottom = idx <= ref->sps->r->sps_num_subpics_minus1 ? top + pps->subpic_height[idx] : pps->height;
+
+    if (refp->is_scaled)
+        y = ff_vvc_scaled_ref_y_end(lc, refp, mv, y0, height, c_idx);
+    else
+        y = y0 + (mv->y >> 4) + height;
+
+    return av_clip64(y, top, bottom);
+}
+
+static int pred_get_affine_chroma_y(const VVCLocalContext *lc, const VVCRefPic *refp,
+                                    const MvField *mvf, const int lx,
+                                    const int sbx, const int sby,
+                                    const int x0, const int y0, const int sbw, const int sbh)
+{
+    const VVCFrameContext *fc = lc->fc;
+    const VVCSPS *sps         = fc->ps.sps;
+    const int hs              = sps->hshift[1];
+    const int vs              = sps->vshift[1];
+    const MvField *mv2;
+    Mv mvc;
+
+    if (!refp->is_scaled || !sps->r->sps_chroma_format_idc || !vs ||
+        av_zero_extend(sby, vs) || av_zero_extend(sbx, hs))
+        return -1;
+
+    mv2    = ff_vvc_get_mvf(fc, x0 + hs * sbw, y0 + vs * sbh);
+    mvc    = mvf->mv[lx];
+    mvc.y += mv2->mv[lx].y;
+    ff_vvc_round_mv(&mvc, 0, 1);
+
+    return pred_get_y(lc, refp, y0, &mvc, sbh << vs, CB);
 }
 
 static void cu_get_max_y(const CodingUnit *cu, int max_y[2][VVC_MAX_REF_ENTRIES], const VVCLocalContext *lc)
 {
     const VVCFrameContext *fc   = lc->fc;
     const PredictionUnit *pu    = &cu->pu;
+    const RefPicList *rpl       = lc->sc->rpl;
 
     if (pu->merge_gpm_flag) {
         for (int i = 0; i < FF_ARRAY_ELEMS(pu->gpm_mv); i++) {
             const MvField *mvf  = pu->gpm_mv + i;
             const int lx        = mvf->pred_flag - PF_L0;
             const int idx       = mvf->ref_idx[lx];
-            const int y         = pred_get_y(lc, cu->y0, mvf->mv + lx, cu->cb_height);
+            const int y         = pred_get_y(lc, rpl[lx].refs + idx, cu->y0, mvf->mv + lx, cu->cb_height, LUMA);
 
             max_y[lx][idx]      = FFMAX(max_y[lx][idx], y);
         }
@@ -2761,18 +2805,28 @@ static void cu_get_max_y(const CodingUnit *cu, int max_y[2][VVC_MAX_REF_ENTRIES]
         const int max_dmvr_off  = (!pu->inter_affine_flag && pu->dmvr_flag) ? 2 : 0;
         const int sbw           = cu->cb_width / mi->num_sb_x;
         const int sbh           = cu->cb_height / mi->num_sb_y;
+
         for (int sby = 0; sby < mi->num_sb_y; sby++) {
             for (int sbx = 0; sbx < mi->num_sb_x; sbx++) {
-                const int x0        = cu->x0 + sbx * sbw;
-                const int y0        = cu->y0 + sby * sbh;
-                const MvField *mvf  = ff_vvc_get_mvf(fc, x0, y0);
+                const int x0       = cu->x0 + sbx * sbw;
+                const int y0       = cu->y0 + sby * sbh;
+                const MvField *mvf = ff_vvc_get_mvf(fc, x0, y0);
                 for (int lx = 0; lx < 2; lx++) {
                     const PredFlag mask = 1 << lx;
                     if (mvf->pred_flag & mask) {
-                        const int idx   = mvf->ref_idx[lx];
-                        const int y     = pred_get_y(lc, y0, mvf->mv + lx, sbh);
+                        const int idx         = mvf->ref_idx[lx];
+                        const VVCRefPic *refp = rpl[lx].refs + idx;
+                        int y                 = pred_get_y(lc, refp, y0, mvf->mv + lx, sbh, LUMA);
 
-                        max_y[lx][idx]  = FFMAX(max_y[lx][idx], y + max_dmvr_off);
+                        if (y < 0)
+                            continue;
+
+                        y += max_dmvr_off;
+                        if (pu->inter_affine_flag) {
+                            const int cy = pred_get_affine_chroma_y(lc, refp, mvf, lx, sbx, sby, x0, y0, sbw, sbh);
+                            y = FFMAX(y, cy);
+                        }
+                        max_y[lx][idx] = FFMAX(max_y[lx][idx], y);
                     }
                 }
             }
@@ -2826,7 +2880,9 @@ int ff_vvc_coding_tree_unit(VVCLocalContext *lc,
     lc->coeffs = fc->tab.coeffs + rs * ctb_size * VVC_MAX_SAMPLE_ARRAYS;
     lc->cu     = NULL;
 
-    ff_vvc_cabac_init(lc, ctu_idx, rx, ry);
+    ret = ff_vvc_cabac_init(lc, ctu_idx, rx, ry);
+    if (ret < 0)
+        return ret;
     ff_vvc_decode_neighbour(lc, x_ctb, y_ctb, rx, ry, rs);
     ret = hls_coding_tree_unit(lc, x_ctb, y_ctb, ctu_idx, rx, ry);
     if (ret < 0)

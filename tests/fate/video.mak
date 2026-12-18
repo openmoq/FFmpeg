@@ -73,6 +73,18 @@ fate-bmv-video: CMD = framecrc -i $(TARGET_SAMPLES)/bmv/SURFING-partial.BMV -pix
 FATE_VIDEO-$(call FRAMECRC, MPEGPS, CAVS) += fate-cavs
 fate-cavs: CMD = framecrc -i $(TARGET_SAMPLES)/cavs/cavs.mpg -an
 
+FATE_VIDEO-$(call FRAMECRC, CAVSVIDEO, CAVS, CAVSVIDEO_PARSER) += fate-cavs-bunny
+fate-cavs-bunny: CMD = framecrc -f cavsvideo -i $(TARGET_SAMPLES)/cavs/bunny.mp4
+
+FATE_VIDEO-$(call FRAMECRC, MPEGTS, CAVS, CAVSVIDEO_PARSER) += fate-cavs-avsplus
+fate-cavs-avsplus: CMD = framecrc -i $(TARGET_SAMPLES)/cavs/avsplus-1080i-testcard.ts -an
+
+FATE_VIDEO-$(call FRAMECRC, MPEGTS, CAVS, CAVSVIDEO_PARSER) += fate-cavs-avsplus-user-data
+fate-cavs-avsplus-user-data: CMD = framecrc -i $(TARGET_SAMPLES)/cavs/avsplus-user-data.ts -an
+
+FATE_VIDEO-$(call FRAMECRC, MPEGTS, CAVS, CAVSVIDEO_PARSER) += fate-cavs-avsplus-awq
+fate-cavs-avsplus-awq: CMD = framecrc -i $(TARGET_SAMPLES)/cavs/avsplus-awq-qp-clip.ts -an
+
 FATE_VIDEO-$(call FRAMECRC, CDG, CDGRAPHICS, SCALE_FILTER) += fate-cdgraphics
 fate-cdgraphics: CMD = framecrc -i $(TARGET_SAMPLES)/cdgraphics/BrotherJohn.cdg -pix_fmt rgba -t 1 -vf scale
 
@@ -282,6 +294,9 @@ fate-mjpeg-ticket3229: CMD = framecrc -idct simple -fflags +bitexact -i $(TARGET
 FATE_VIDEO-$(call FRAMECRC, MVI, MOTIONPIXELS, SCALE_FILTER) += fate-motionpixels
 fate-motionpixels: CMD = framecrc -i $(TARGET_SAMPLES)/motion-pixels/INTRO-partial.MVI -an -pix_fmt rgb24 -frames:v 111 -vf scale
 
+FATE_VIDEO-$(call FRAMECRC, MPEGVIDEO, MPEG1VIDEO, MPEGVIDEO_PARSER) += fate-mpeg1-full-pel
+fate-mpeg1-full-pel: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg1/full_pel.m1v
+
 FATE_VIDEO-$(call FRAMECRC, MPEGTS, MPEG2VIDEO, MPEGVIDEO_PARSER) += fate-mpeg2-field-enc fate-mpeg2-ticket186
 fate-mpeg2-field-enc: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg2/mpeg2_field_encoding.ts -an -frames:v 30
 fate-mpeg2-ticket186: CMD = framecrc -flags +bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg2/t.mpg -an
@@ -415,6 +430,9 @@ FATE_VIDEO-$(call FRAMECRC, RM, RV60) += fate-rv60-72x72
 fate-rv60-72x72: CMD = framecrc -i $(TARGET_SAMPLES)/rv60/test72x72.rmhd -an
 
 fate-rv60: fate-rv60-72x72 fate-rv60-512x512
+
+FATE_VIDEO-$(call FRAMECRC, AVI, IMM6, SCALE_FILTER) += fate-imm6
+fate-imm6: CMD = framecrc -i $(TARGET_SAMPLES)/imm6/imm6.avi -an -pix_fmt yuv420p10le -vf scale
 
 FATE_VIDEO += $(FATE_VIDEO-yes)
 

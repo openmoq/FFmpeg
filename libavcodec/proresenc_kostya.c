@@ -323,7 +323,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic,
     int i, xp, yp;
     int total_size = 0;
     const uint16_t *src;
-    int num_cblocks, pwidth, line_add;
+    int num_cblocks, pwidth, line_add, picture_height;
     ptrdiff_t linesize;
     int is_chroma;
     uint16_t *qmat;
@@ -333,6 +333,10 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic,
         line_add = 0;
     else
         line_add = ctx->cur_picture_idx ^ !(pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
+
+    if ((y << 4) * ctx->pictures_per_frame + line_add >= avctx->height)
+        line_add = 0;
+    picture_height = (avctx->height - line_add + ctx->pictures_per_frame - 1) / ctx->pictures_per_frame;
 
     if (ctx->force_quant) {
         qmat = ctx->quants[0];
@@ -369,7 +373,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic,
 
         if (i < 3) {
             get_slice_data(ctx, src, linesize, xp, yp,
-                           pwidth, avctx->height / ctx->pictures_per_frame,
+                           pwidth, picture_height,
                            ctx->blocks[0], ctx->emu_buf,
                            mbs_per_slice, num_cblocks, is_chroma);
             if (!is_chroma) {/* luma quant */
@@ -383,7 +387,7 @@ static int encode_slice(AVCodecContext *avctx, const AVFrame *pic,
             }
         } else {
             get_alpha_data(ctx, src, linesize, xp, yp,
-                           pwidth, avctx->height / ctx->pictures_per_frame,
+                           pwidth, picture_height,
                            ctx->blocks[0], mbs_per_slice, ctx->alpha_bits);
             encode_alpha_plane(ctx, pb, mbs_per_slice, ctx->blocks[0], quant);
         }
@@ -570,13 +574,17 @@ static int find_slice_quant(AVCodecContext *avctx,
     int overquant;
     uint16_t *qmat;
     uint16_t *qmat_chroma;
-    int linesize[4], line_add;
+    int linesize[4], line_add, picture_height;
     int alpha_bits = 0;
 
     if (ctx->pictures_per_frame == 1)
         line_add = 0;
     else
         line_add = ctx->cur_picture_idx ^ !(ctx->pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
+
+    if ((y << 4) * ctx->pictures_per_frame + line_add >= avctx->height)
+        line_add = 0;
+    picture_height = (avctx->height - line_add + ctx->pictures_per_frame - 1) / ctx->pictures_per_frame;
     mbs = x + mbs_per_slice;
 
     for (i = 0; i < ctx->num_planes; i++) {
@@ -599,12 +607,12 @@ static int find_slice_quant(AVCodecContext *avctx,
 
         if (i < 3) {
             get_slice_data(ctx, src, linesize[i], xp, yp,
-                           pwidth, avctx->height / ctx->pictures_per_frame,
+                           pwidth, picture_height,
                            td->blocks[i], td->emu_buf,
                            mbs_per_slice, num_cblocks[i], is_chroma[i]);
         } else {
             get_alpha_data(ctx, src, linesize[i], xp, yp,
-                           pwidth, avctx->height / ctx->pictures_per_frame,
+                           pwidth, picture_height,
                            td->blocks[i], mbs_per_slice, ctx->alpha_bits);
         }
     }
@@ -745,7 +753,7 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                         const AVFrame *pic, int *got_packet)
 {
     ProresContext *ctx = avctx->priv_data;
-    uint8_t *orig_buf, *buf, *slice_hdr, *slice_sizes, *tmp;
+    uint8_t *orig_buf, *buf, *slice_hdr, *slice_sizes;
     uint8_t *picture_size_pos;
     PutBitContext pb;
     int x, y, i, mb, q = 0;
@@ -754,58 +762,26 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     int frame_size, picture_size, slice_size;
     int pkt_size, ret;
     int max_slice_size = (ctx->frame_size_upper_bound - 200) / (ctx->pictures_per_frame * ctx->slices_per_picture + 1);
-    uint8_t frame_flags;
+    int slice_size_upper_bound = ctx->slice_size_upper_bound;
 
     ctx->pic = pic;
-    pkt_size = ctx->frame_size_upper_bound;
+    pkt_size = ctx->frame_size_upper_bound + slice_size_upper_bound;
 
     if ((ret = ff_alloc_packet(avctx, pkt, pkt_size + FF_INPUT_BUFFER_MIN_SIZE)) < 0)
         return ret;
 
     orig_buf = pkt->data;
 
-    // frame atom
-    orig_buf += 4;                              // frame size
-    bytestream_put_be32  (&orig_buf, FRAME_ID); // frame container ID
-    buf = orig_buf;
-
-    // frame header
-    tmp = buf;
-    buf += 2;                                   // frame header size will be stored here
-    bytestream_put_be16  (&buf, ctx->chroma_factor != CFACTOR_Y422 || ctx->alpha_bits ? 1 : 0);
-    bytestream_put_buffer(&buf, ctx->vendor, 4);
-    bytestream_put_be16  (&buf, avctx->width);
-    bytestream_put_be16  (&buf, avctx->height);
-
-    frame_flags = ctx->chroma_factor << 6;
-    if (avctx->flags & AV_CODEC_FLAG_INTERLACED_DCT)
-        frame_flags |= (pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? 0x04 : 0x08;
-    bytestream_put_byte  (&buf, frame_flags);
-
-    bytestream_put_byte  (&buf, 0);             // reserved
-    bytestream_put_byte  (&buf, pic->color_primaries);
-    bytestream_put_byte  (&buf, pic->color_trc);
-    bytestream_put_byte  (&buf, pic->colorspace);
-    bytestream_put_byte  (&buf, ctx->alpha_bits >> 3);
-    bytestream_put_byte  (&buf, 0);             // reserved
-    if (ctx->quant_sel != QUANT_MAT_DEFAULT) {
-        bytestream_put_byte  (&buf, 0x03);      // matrix flags - both matrices are present
-        bytestream_put_buffer(&buf, ctx->quant_mat, 64);        // luma quantisation matrix
-        bytestream_put_buffer(&buf, ctx->quant_chroma_mat, 64); // chroma quantisation matrix
-    } else {
-        bytestream_put_byte  (&buf, 0x00);      // matrix flags - default matrices are used
-    }
-    bytestream_put_be16  (&tmp, buf - orig_buf); // write back frame header size
+    buf = ff_prores_kostya_write_frame_header(avctx, ctx, &orig_buf, pic->flags,
+                                               pic->color_primaries, pic->color_trc,
+                                               pic->colorspace);
 
     for (ctx->cur_picture_idx = 0;
          ctx->cur_picture_idx < ctx->pictures_per_frame;
          ctx->cur_picture_idx++) {
         // picture header
         picture_size_pos = buf + 1;
-        bytestream_put_byte  (&buf, 0x40);          // picture header size (in bits)
-        buf += 4;                                   // picture data size will be stored here
-        bytestream_put_be16  (&buf, ctx->slices_per_picture);
-        bytestream_put_byte  (&buf, av_log2(ctx->mbs_per_slice) << 4); // slice width and height in MBs
+        buf = ff_prores_kostya_write_picture_header(ctx, buf);
 
         // seek table - will be filled during slice encoding
         slice_sizes = buf;
@@ -831,7 +807,7 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                 bytestream_put_byte(&buf, slice_hdr_size << 3);
                 slice_hdr = buf;
                 buf += slice_hdr_size - 1;
-                if (pkt_size <= buf - orig_buf + 2 * max_slice_size) {
+                if (pkt_size - (buf - orig_buf) < slice_size_upper_bound) {
                     uint8_t *start = pkt->data;
                     // Recompute new size according to max_slice_size
                     // and deduce delta
@@ -839,7 +815,7 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                                 ctx->slices_per_picture + 1) *
                                 max_slice_size - pkt_size;
 
-                    delta = FFMAX(delta, 2 * max_slice_size);
+                    delta = FFMAX(delta, slice_size_upper_bound);
                     ctx->frame_size_upper_bound += delta;
 
                     if (!ctx->warn) {
@@ -861,7 +837,6 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                     picture_size_pos = pkt->data + (picture_size_pos - start);
                     slice_sizes      = pkt->data + (slice_sizes      - start);
                     slice_hdr        = pkt->data + (slice_hdr        - start);
-                    tmp              = pkt->data + (tmp              - start);
                 }
                 init_put_bits(&pb, buf, (pkt_size - (buf - orig_buf)));
                 ret = encode_slice(avctx, pic, &pb, sizes, x, y, q,

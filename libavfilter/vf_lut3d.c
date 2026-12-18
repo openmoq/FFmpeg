@@ -1386,9 +1386,9 @@ static void update_clut_planar(LUT3DContext *lut3d, const AVFrame *frame)
                 const uint##nbits##_t *rsrc = (const uint##nbits##_t *) \
                     (datar + y*rlinesize);                              \
                 struct rgbvec *vec = &lut3d->lut[i * level2 + j * level + k]; \
-                vec->r = gsrc[x] / (float)((1<<(depth)) - 1);           \
-                vec->g = bsrc[x] / (float)((1<<(depth)) - 1);           \
-                vec->b = rsrc[x] / (float)((1<<(depth)) - 1);           \
+                vec->r = rsrc[x] / (float)((1<<(depth)) - 1);           \
+                vec->g = gsrc[x] / (float)((1<<(depth)) - 1);           \
+                vec->b = bsrc[x] / (float)((1<<(depth)) - 1);           \
                 if (++x == w) {                                         \
                     x = 0;                                              \
                     y++;                                                \
@@ -1898,6 +1898,11 @@ static int interp_1d_##nbits##_##name##_p##depth(AVFilterContext *ctx,       \
             float r = srcr[x] * scale_r;                                     \
             float g = srcg[x] * scale_g;                                     \
             float b = srcb[x] * scale_b;                                     \
+            if (depth < nbits && (srcr[x] | srcg[x] | srcb[x]) >> depth) {   \
+                r = FFMIN(srcr[x], factor) * scale_r;                        \
+                g = FFMIN(srcg[x], factor) * scale_g;                        \
+                b = FFMIN(srcb[x], factor) * scale_b;                        \
+            }                                                                \
             r = interp_1d_##name(lut1d, 0, r);                               \
             g = interp_1d_##name(lut1d, 1, g);                               \
             b = interp_1d_##name(lut1d, 2, b);                               \

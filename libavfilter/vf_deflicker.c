@@ -146,7 +146,7 @@ static int deflicker16(AVFilterContext *ctx,
 
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
-            dst[x] = av_clip(src[x] * f, 0, max);
+            dst[x] = FFMIN(src[x] * f, max);
         }
 
         dst += dst_linesize / 2;
@@ -298,7 +298,7 @@ static void get_pm_factor(AVFilterContext *ctx, float *f)
 static int comparef(const void *a, const void *b)
 {
     const float *aa = a, *bb = b;
-    return round(aa - bb);
+    return FFDIFFSIGN(*aa, *bb);
 }
 
 static void get_median_factor(AVFilterContext *ctx, float *f)
@@ -333,7 +333,7 @@ static int config_input(AVFilterLink *inlink)
         s->calc_avgy = calc_avgy16;
     }
 
-    s->histogram = av_calloc(1 << s->depth, sizeof(*s->histogram));
+    s->histogram = av_calloc(1 << (s->depth > 8 ? 16 : 8), sizeof(*s->histogram));
     if (!s->histogram)
         return AVERROR(ENOMEM);
 
@@ -378,7 +378,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *buf)
     s->get_factor(ctx, &f);
     if (!s->bypass)
         s->deflicker(ctx, in->data[0], in->linesize[0], out->data[0], out->linesize[0],
-                     outlink->w, outlink->h, f);
+                     outlink->w, outlink->h, av_clipf(f, 0, (1 << s->depth) - 1));
     for (y = 1 - s->bypass; y < s->nb_planes; y++) {
         av_image_copy_plane(out->data[y], out->linesize[y],
                             in->data[y], in->linesize[y],
@@ -424,6 +424,11 @@ static int request_frame(AVFilterLink *outlink)
         if (!buf)
             return AVERROR(ENOMEM);
 
+        if (!s->eof && s->mode == MEDIAN) {
+            // the window never filled, repeat the last frame like the drain does
+            for (int i = s->available; i < s->size; i++)
+                s->luminance[i] = s->luminance[s->available - 1];
+        }
         s->eof = 1;
         ret = filter_frame(ctx->inputs[0], buf);
         s->available--;

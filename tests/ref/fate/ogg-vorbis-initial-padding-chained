@@ -47,7 +47,7 @@ data_hash=CRC32:dab3c9f5
 [SIDE_DATA]
 side_data_type=Skip Samples
 skip_samples=0
-discard_padding=405
+discard_padding=277
 skip_reason=0
 discard_reason=0
 [/SIDE_DATA]
@@ -104,7 +104,7 @@ data_hash=CRC32:dab3c9f5
 [SIDE_DATA]
 side_data_type=Skip Samples
 skip_samples=0
-discard_padding=405
+discard_padding=277
 skip_reason=0
 discard_reason=0
 [/SIDE_DATA]
@@ -140,9 +140,9 @@ nb_streams=1
 nb_programs=0
 nb_stream_groups=0
 format_name=ogg
-start_time=-0.002902
-duration=0.032902
+start_time=0.000000
+duration=0.030000
 size=7151
-bit_rate=1738739
+bit_rate=1906933
 probe_score=100
 [/FORMAT]

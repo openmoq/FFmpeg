@@ -553,6 +553,8 @@ typedef struct H264Context {
 
     int has_recovery_point;
 
+    int film_grain_warning_shown;
+
     int missing_fields;
 
     /* for frame threading, this is set to 1
@@ -569,6 +571,15 @@ typedef struct H264Context {
      * cropping */
     int width_from_caller;
     int height_from_caller;
+    int has_b_frames_from_caller;
+
+    struct {
+        uint32_t seen[MAX_SPS_COUNT + 1]; ///< includes the active SPS
+        int count;         ///< one past capacity once history is incomplete
+        int max_depth;     ///< highest depth saved over the decoder lifetime
+        int can_reset;     ///< no successful SPS setup since open or flush
+        uint32_t active_crc; ///< last successfully set up SPS payload
+    } sps_history;
 
     int enable_er;
     ERContext er;
@@ -681,17 +692,6 @@ void ff_h264_filter_mb(const H264Context *h, H264SliceContext *sl, int mb_x, int
 static av_always_inline int get_chroma_qp(const PPS *pps, int t, int qscale)
 {
     return pps->chroma_qp_table[t][qscale];
-}
-
-static inline int ff_h264_skip_all_pixels(const AVCodecContext *avctx)
-{
-    return avctx->skip_pred >= AVDISCARD_ALL &&
-           avctx->skip_idct >= AVDISCARD_ALL &&
-           !avctx->err_recognition &&
-           !(avctx->flags2 & AV_CODEC_FLAG2_CHUNKS) &&
-           !(avctx->export_side_data & (AV_CODEC_EXPORT_DATA_MVS |
-                                        AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS)) &&
-           !(avctx->debug & (FF_DEBUG_QP | FF_DEBUG_MB_TYPE));
 }
 
 int ff_h264_field_end(H264Context *h, H264SliceContext *sl, int in_setup);

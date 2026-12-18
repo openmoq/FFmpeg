@@ -195,8 +195,14 @@ static int get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags)
     default:
         return -1;
     }
+    if (!new)
+        return AVERROR(ENOMEM);
 
-    av_frame_copy_props(new, frame);
+    int ret = av_frame_copy_props(new, frame);
+    if (ret < 0) {
+        av_frame_free(&new);
+        return ret;
+    }
     av_frame_unref(frame);
     av_frame_move_ref(frame, new);
     av_frame_free(&new);
@@ -557,7 +563,10 @@ static int decode_packet(AVFilterContext *ctx, int i)
             }
             st->last_pts = frame->pts;
         }
-        ret = ff_filter_frame(outlink, av_frame_clone(frame));
+        AVFrame *out = av_frame_clone(frame);
+        if (!out)
+            return AVERROR(ENOMEM);
+        ret = ff_filter_frame(outlink, out);
         if (ret < 0)
             return ret;
         if (ret == 0)
@@ -607,7 +616,9 @@ static int activate(AVFilterContext *ctx)
         for (int i = 0; i < ctx->nb_outputs; i++) {
             if (!movie->st[i].eof) {
                 ret = decode_packet(ctx, i);
-                if (ret <= 0)
+                if (ret < 0)
+                    return ret;
+                if (ret == 0)
                     movie->st[i].eof = 1;
             }
             nb_eofs += movie->st[i].eof == 1;
@@ -652,6 +663,8 @@ static int process_command(AVFilterContext *ctx, const char *cmd, const char *ar
         char tail[2];
 
         if (sscanf(args, "%i|%"SCNi64"|%i %1s", &idx, &ts, &flags, tail) != 3)
+            return AVERROR(EINVAL);
+        if (idx + 1U > movie->format_ctx->nb_streams)
             return AVERROR(EINVAL);
 
         ret = av_seek_frame(movie->format_ctx, idx, ts, flags);
