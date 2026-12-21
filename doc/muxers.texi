@@ -3203,8 +3203,6 @@ Streaming Format (MSF) catalog, which libmoq publishes alongside the media. The
 catalog holds the codec string, bitrate and initialization data of each track,
 and its language, label, alternate group and render group when they are set.
 
-Each object holds one access unit in the Low Overhead Container (LOC)
-format.
 Each video keyframe starts a new MOQ group. Audio is sent one frame per MOQ
 object, and the number of frames per group is set by
 @option{moq_audio_fragment_frames}.
@@ -3252,6 +3250,20 @@ rejected with an error that names the correct spelling.
 
 The muxer waits up to 5 seconds for the relay to accept the namespace before
 sending any media, and fails if the namespace is not accepted in time.
+
+@item moq_packaging @var{packaging}
+Set how media is packaged inside MOQ objects. Default value is @samp{loc}.
+Accepts the following values:
+@table @samp
+@item loc
+Low Overhead Container (LOC): each object holds one access unit.
+@item cmaf
+Common Media Application Format (CMAF): each object holds one
+@samp{moof}+@samp{mdat} fragment with one frame, and the catalog carries the
+initialization segment. Video timestamps use the declared frame rate as their
+timescale, so the input must have a constant frame rate that matches it. Use
+@option{-r} or @option{-fps_mode cfr} if it does not.
+@end table
 
 @item moq_video_track @var{string}
 @itemx moq_audio_track @var{string}
@@ -3332,7 +3344,8 @@ The following per-stream metadata keys, set with
 Set the catalog track name. This is required when there is more than one
 stream of a type, and names must be unique.
 @item language
-Set the catalog @samp{lang} field.
+Set the catalog @samp{lang} field. With CMAF packaging, the language is also
+written to the initialization segment.
 @item moq_label
 Set the catalog @samp{label} field, a human-readable name used for track
 selection.
@@ -3344,7 +3357,7 @@ inferred.
 @end table
 
 @subsection Capture time
-Each object carries a capture timestamp, so a player can
+With LOC packaging, each object carries a capture timestamp, so a player can
 present audio and video in sync and measure latency. The timestamp is the
 packet's presentation time plus one wall-clock offset that all tracks share.
 The offset is taken from the first of these that is available:
@@ -3361,6 +3374,12 @@ when @option{-export_side_data prft} is set, for example with
 the time at which the muxer started; the first packet is stamped with that
 time.
 @end itemize
+
+With CMAF packaging, each chunk instead carries a @samp{prft} box. It holds the
+packet's producer reference time when the encoder attached one, and the
+wall-clock time at which the chunk was written otherwise.
+@option{start_time_realtime} does not change it. The box is not written when
+the @code{bitexact} flag is set.
 
 @subsection Live capture
 Streams are interleaved by timestamp only until the first packet of each
@@ -3387,7 +3406,7 @@ timestamp themselves.
 @subsection Examples
 @itemize
 @item
-Use @command{ffmpeg} to publish a camera encode:
+Use @command{ffmpeg} to publish a camera encode with LOC packaging:
 @example
 ffmpeg -re -i INPUT -c:v libx264 -g 30 -maxrate:v 3M -bufsize:v 6M \
        -c:a aac -b:a 128k -f moq -moq_namespace demo-live \
@@ -3395,14 +3414,15 @@ ffmpeg -re -i INPUT -c:v libx264 -g 30 -maxrate:v 3M -bufsize:v 6M \
 @end example
 
 @item
-Use @command{ffmpeg} to publish two video renditions as alternates:
+Use @command{ffmpeg} to publish two video renditions as alternates, with CMAF
+packaging:
 @example
 ffmpeg -re -i INPUT -map 0:v -map 0:v -map 0:a \
        -c:v libx264 -g 30 -s:v:0 1280x720 -maxrate:v:0 3M -bufsize:v:0 6M \
        -s:v:1 640x360 -maxrate:v:1 1M -bufsize:v:1 2M -c:a aac -b:a 128k \
        -metadata:s:v:0 moq_track=hd -metadata:s:v:1 moq_track=sd \
        -metadata:s:v:0 moq_alt_group=1 -metadata:s:v:1 moq_alt_group=1 \
-       -f moq -moq_namespace demo-live \
+       -f moq -moq_packaging cmaf -moq_namespace demo-live \
        moqt://relay.example.com:4433
 @end example
 @end itemize
