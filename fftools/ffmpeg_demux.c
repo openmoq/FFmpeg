@@ -539,7 +539,8 @@ static void readrate_sleep(Demuxer *d)
         InputStream *ist = f->streams[i];
         DemuxStream  *ds = ds_from_ist(ist);
         int64_t stream_ts_offset, pts, pts_diff;
-        if (ds->discard || ds->finished || ds->first_dts == AV_NOPTS_VALUE)
+        if (ds->discard || ds->finished || ds->first_dts == AV_NOPTS_VALUE ||
+            ist->par->codec_id == AV_CODEC_ID_SCTE_35)
             continue;
 
         stream_ts_offset = FFMAX(ds->first_dts, file_start);

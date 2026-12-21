@@ -38,6 +38,8 @@
 #include <moq/rcbuf.h>
 #include <moq/wire.h>
 
+#include "libavutil/avstring.h"
+#include "libavutil/base64.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mathematics.h"
 #include "libavutil/mem.h"
@@ -66,6 +68,10 @@
 #define MOQ_AAC_OTI 0x40
 
 #define MOQ_AUDIO_FRAGMENT_FRAMES_MAX 1024
+
+#define MOQ_SCTE35_EVENT_TYPE "urn:scte:scte35:2022:bin"
+#define MOQ_SCTE35_PTS_MASK   ((UINT64_C(1) << 33) - 1)
+#define MOQ_SCTE35_PENDING_MAX 8
 
 #define MOQ_CMAF_MOVFLAGS                                                      \
     "+cmaf+frag_custom+empty_moov+default_base_moof+skip_trailer+frag_discont"
@@ -195,6 +201,7 @@ typedef struct MOQTrack {
     AVStream *stream;
     moq_media_track_t *media;
     int is_audio;
+    int is_scte35;
     const MOQCodecDesc *desc;
 
     const char *name;
@@ -219,12 +226,19 @@ typedef struct MOQTrack {
     int sent_frames;
 } MOQTrack;
 
+typedef struct MOQScte35Cue {
+    uint8_t *section;
+    int size;
+    int64_t splice; /* microseconds, on the packets' timeline */
+} MOQScte35Cue;
+
 typedef struct MOQContext {
     const AVClass *av_class;
 
     char *namespace_str;
     char *video_track_name;
     char *audio_track_name;
+    char *scte35_track_name;
     char *ca_file;
     int insecure;
     int packaging;
@@ -250,6 +264,12 @@ typedef struct MOQContext {
 
     MOQTrack *tracks; /* one per AVStream, same index */
     int nb_tracks;
+
+    int scte35_stream; /* -1 if none */
+    int scte35_parent;
+    /* cues received before the video track was published */
+    MOQScte35Cue scte35_pending[MOQ_SCTE35_PENDING_MAX];
+    int nb_scte35_pending;
 } MOQContext;
 
 typedef struct MOQObject {
@@ -618,6 +638,77 @@ static int moq_group_tag(AVFormatContext *s, const MOQTrack *trk,
     return 0;
 }
 
+static int moq_scte35_send(AVFormatContext *s, const MOQScte35Cue *cue)
+{
+    MOQContext *ctx = s->priv_data;
+    MOQTrack *trk = &ctx->tracks[ctx->scte35_stream];
+    const MOQTrack *parent = &ctx->tracks[ctx->scte35_parent];
+    int64_t m_us = ctx->capture_offset + cue->splice;
+    char *b64, *record;
+    moq_result_t res;
+
+    if (moq_is_cmaf(ctx)) {
+        AVRational tb = parent->cmaf_mux->streams[0]->time_base;
+
+        /* round to the fragmenter's timescale, so "m" matches a frame */
+        m_us = av_rescale_q(av_rescale_q(cue->splice, AV_TIME_BASE_Q, tb), tb,
+                            AV_TIME_BASE_Q);
+    }
+
+    b64 = av_malloc(AV_BASE64_SIZE(cue->size));
+    if (!b64)
+        return AVERROR(ENOMEM);
+    av_base64_encode(b64, AV_BASE64_SIZE(cue->size), cue->section, cue->size);
+    record = av_asprintf("[{\"m\":%" PRId64 ",\"data\":"
+                         "{\"scte35_payload\":\"%s\"}}]",
+                         FFMAX(m_us, 0) / 1000, b64);
+    av_free(b64);
+    if (!record)
+        return AVERROR(ENOMEM);
+
+    res = moq_media_sender_write_event(ctx->tx, trk->media,
+                                       (const uint8_t *)record,
+                                       strlen(record));
+    if (res != MOQ_OK)
+        av_log(s, AV_LOG_WARNING, "SCTE-35 cue not sent: %s\n",
+               moq_strerror(res));
+    else
+        av_log(s, AV_LOG_VERBOSE, "SCTE-35 record on '%s': %s\n", trk->name,
+               record);
+    av_free(record);
+    return 0;
+}
+
+static int moq_scte35_add_track(AVFormatContext *s, MOQTrack *parent)
+{
+    MOQContext *ctx = s->priv_data;
+    MOQTrack *trk = &ctx->tracks[ctx->scte35_stream];
+    moq_media_event_track_cfg_t ecfg;
+    moq_result_t res;
+
+    memset(&ecfg, 0, sizeof(ecfg));
+    ecfg.struct_size = sizeof(ecfg);
+    ecfg.name        = moq_bytes_cstr(trk->name);
+    ecfg.event_type  = moq_bytes_cstr(MOQ_SCTE35_EVENT_TYPE);
+    res = moq_media_sender_add_event_track(ctx->tx, parent->media, &ecfg,
+                                           &trk->media);
+    if (res != MOQ_OK)
+        return moq_err(s, res, "Could not add the SCTE-35 track");
+
+    av_log(s, AV_LOG_VERBOSE, "Published SCTE-35 event timeline track '%s' "
+           "(depends on '%s')\n", trk->name, parent->name);
+
+    for (int i = 0; i < ctx->nb_scte35_pending; i++) {
+        int ret = moq_scte35_send(s, &ctx->scte35_pending[i]);
+
+        av_freep(&ctx->scte35_pending[i].section);
+        if (ret < 0)
+            return ret;
+    }
+    ctx->nb_scte35_pending = 0;
+    return 0;
+}
+
 static int moq_add_track(AVFormatContext *s, MOQTrack *trk,
                          const uint8_t *init_data, size_t init_data_len) {
     MOQContext *ctx = s->priv_data;
@@ -683,6 +774,10 @@ static int moq_add_track(AVFormatContext *s, MOQTrack *trk,
     moq_result_t res = moq_media_sender_add_track(ctx->tx, &tcfg, &trk->media);
     if (res != MOQ_OK)
         return moq_err(s, res, "Could not add the track");
+
+    if (ctx->scte35_parent >= 0 && trk == &ctx->tracks[ctx->scte35_parent] &&
+        (ret = moq_scte35_add_track(s, trk)) < 0)
+        return ret;
 
     av_log(s, AV_LOG_VERBOSE,
            "Published %s %s track '%s' as %.*s (%d bytes of init data",
@@ -855,7 +950,7 @@ static int moq_resolve_track_name(AVFormatContext *s, MOQTrack *trk,
 
 static int moq_query_codec(enum AVCodecID id, int std_compliance)
 {
-    return moq_find_codec(id) != NULL;
+    return moq_find_codec(id) != NULL || id == AV_CODEC_ID_SCTE_35;
 }
 
 static av_cold int moq_init(AVFormatContext *s)
@@ -880,20 +975,39 @@ static av_cold int moq_init(AVFormatContext *s)
 
     int nb_video = 0, nb_audio = 0;
 
+    ctx->scte35_stream = ctx->scte35_parent = -1;
     for (int i = 0; i < s->nb_streams; i++) {
-        enum AVMediaType type = s->streams[i]->codecpar->codec_type;
+        const AVCodecParameters *par = s->streams[i]->codecpar;
+        enum AVMediaType type = par->codec_type;
 
         if (type == AVMEDIA_TYPE_VIDEO) {
-            nb_video++;
+            if (!nb_video++)
+                ctx->scte35_parent = i;
         } else if (type == AVMEDIA_TYPE_AUDIO) {
             nb_audio++;
+        } else if (type == AVMEDIA_TYPE_DATA &&
+                   par->codec_id == AV_CODEC_ID_SCTE_35) {
+            if (ctx->scte35_stream >= 0) {
+                av_log(s, AV_LOG_ERROR, "Streams %d and %d both carry "
+                       "SCTE-35; this muxer publishes one\n",
+                       ctx->scte35_stream, i);
+                return AVERROR(EINVAL);
+            }
+            ctx->scte35_stream = i;
         } else {
             const char *type_name = av_get_media_type_string(type);
             av_log(s, AV_LOG_ERROR, "Stream %d is %s; this muxer publishes "
-                   "only video and audio streams\n", i,
+                   "only video, audio and SCTE-35 streams\n", i,
                    type_name ? type_name : "unknown");
             return AVERROR(EINVAL);
         }
+    }
+    if (ctx->scte35_stream < 0) {
+        ctx->scte35_parent = -1;
+    } else if (ctx->scte35_parent < 0) {
+        av_log(s, AV_LOG_ERROR, "The SCTE-35 stream needs a video stream: "
+               "its event timeline depends on the first one\n");
+        return AVERROR(EINVAL);
     }
 
     ctx->tracks = av_calloc(s->nb_streams, sizeof(*ctx->tracks));
@@ -907,6 +1021,21 @@ static av_cold int moq_init(AVFormatContext *s)
 
         trk->stream = s->streams[i];
         trk->is_audio = codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+
+        if (i == ctx->scte35_stream) {
+            const AVDictionaryEntry *e = av_dict_get(trk->stream->metadata,
+                                                     "moq_track", NULL, 0);
+
+            trk->is_scte35 = 1;
+            trk->name = e ? e->value : ctx->scte35_track_name;
+            if (!trk->name || !*trk->name) {
+                av_log(s, AV_LOG_ERROR, "The SCTE-35 stream needs a catalog "
+                       "track name (moq_scte35_track)\n");
+                return AVERROR(EINVAL);
+            }
+            avpriv_set_pts_info(s->streams[i], 64, 1, MOQ_TIMESCALE);
+            continue;
+        }
 
         int ret = moq_resolve_track_name(s, trk,
                                          trk->is_audio ? nb_audio : nb_video);
@@ -996,6 +1125,8 @@ static av_cold int moq_init(AVFormatContext *s)
     for (int i = 0; i < ctx->nb_tracks; i++) {
         MOQTrack *trk = &ctx->tracks[i];
 
+        if (trk->is_scte35)
+            continue; /* added with the video track it depends on */
         if (trk->stream->codecpar->extradata_size <= 0) {
             av_log(s, AV_LOG_VERBOSE,
                    "Stream %d carries no decoder configuration yet; its track "
@@ -1095,6 +1226,127 @@ static int moq_create_track_from_pkt(AVFormatContext *s, MOQTrack *trk, const AV
     return moq_wait_ready(s);
 }
 
+/* One wall-clock offset for all tracks keeps them in sync. */
+static void moq_set_capture_offset(AVFormatContext *s, const AVPacket *pkt,
+                                   int64_t pts)
+{
+    MOQContext *ctx = s->priv_data;
+    size_t prft_size;
+    const AVProducerReferenceTime *prft;
+    int64_t wallclock = ctx->start_wallclock;
+
+    if (ctx->capture_offset != AV_NOPTS_VALUE)
+        return;
+    prft = (const AVProducerReferenceTime *)av_packet_get_side_data(
+        pkt, AV_PKT_DATA_PRFT, &prft_size);
+    if (prft && prft_size == sizeof(*prft) && prft->wallclock > 0)
+        wallclock = prft->wallclock;
+    ctx->capture_offset = wallclock - pts;
+}
+
+/* SCTE 35 splice_info_section (9.6). Returns 1 with *pts90 set, or 0 if the
+ * cue names no splice time. */
+static int moq_scte35_splice_pts(const uint8_t *buf, int size,
+                                 uint64_t *pts90)
+{
+    const uint8_t *end, *cmd, *st;
+    uint64_t adjustment;
+    int section_len;
+
+    if (size < 3 || buf[0] != 0xfc)
+        return AVERROR_INVALIDDATA;
+    section_len = AV_RB16(buf + 1) & 0xfff;
+    if (section_len < 17 || section_len + 3 > size)
+        return AVERROR_INVALIDDATA;
+    end = buf + 3 + section_len - 4;
+    if (buf[4] & 0x80)
+        return 0;
+    adjustment = (uint64_t)(buf[4] & 1) << 32 | AV_RB32(buf + 5);
+    cmd = buf + 14;
+
+    switch (buf[13]) {
+    case 0x05:
+        if (end - cmd < 5)
+            return AVERROR_INVALIDDATA;
+        if (cmd[4] & 0x80)
+            return 0;
+        if (end - cmd < 6)
+            return AVERROR_INVALIDDATA;
+        if ((cmd[5] & 0x50) != 0x40)
+            return 0;
+        st = cmd + 6;
+        break;
+    case 0x06:
+        st = cmd;
+        break;
+    default:
+        return 0;
+    }
+    if (end - st < 1)
+        return AVERROR_INVALIDDATA;
+    if (!(st[0] & 0x80))
+        return 0;
+    if (end - st < 5)
+        return AVERROR_INVALIDDATA;
+    *pts90 = (((uint64_t)(st[0] & 1) << 32 | AV_RB32(st + 1)) + adjustment) &
+             MOQ_SCTE35_PTS_MASK;
+    return 1;
+}
+
+static int moq_scte35_write_packet(AVFormatContext *s, const AVPacket *pkt)
+{
+    MOQContext *ctx = s->priv_data;
+    int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    MOQScte35Cue cue = { .size = pkt->size, .splice = pts };
+    uint64_t pts90;
+    int ret;
+
+    if (pts == AV_NOPTS_VALUE) {
+        av_log(s, AV_LOG_WARNING, "SCTE-35 packet without a timestamp "
+               "dropped\n");
+        return 0;
+    }
+    ret = moq_scte35_splice_pts(pkt->data, pkt->size, &pts90);
+    if (ret < 0) {
+        av_log(s, AV_LOG_WARNING, "SCTE-35 packet that is not a "
+               "splice_info_section dropped (%d bytes)\n", pkt->size);
+        return 0;
+    }
+    if (ret) {
+        uint64_t ref90 = (uint64_t)av_rescale(pts, 90000, MOQ_TIMESCALE) &
+                         MOQ_SCTE35_PTS_MASK;
+        int64_t diff = (pts90 - ref90) & MOQ_SCTE35_PTS_MASK;
+
+        /* the 33-bit wrap nearest to the packet */
+        if (diff >= INT64_C(1) << 32)
+            diff -= INT64_C(1) << 33;
+        cue.splice = pts + av_rescale(diff, MOQ_TIMESCALE, 90000);
+        if (FFABS(diff) > 600 * 90000)
+            av_log(s, AV_LOG_WARNING, "SCTE-35 splice time %.1f s from its "
+                   "packet: the section and the packets must share a clock "
+                   "(-copyts)\n", diff / 90000.0);
+    }
+    moq_set_capture_offset(s, pkt, pts);
+
+    if (ctx->tracks[ctx->scte35_stream].media) {
+        cue.section = pkt->data;
+        return moq_scte35_send(s, &cue);
+    }
+
+    cue.section = av_memdup(pkt->data, pkt->size);
+    if (!cue.section)
+        return AVERROR(ENOMEM);
+    if (ctx->nb_scte35_pending == MOQ_SCTE35_PENDING_MAX) {
+        av_log(s, AV_LOG_WARNING, "SCTE-35: dropping a cue made before the "
+               "video track was published\n");
+        av_free(ctx->scte35_pending[0].section);
+        memmove(&ctx->scte35_pending[0], &ctx->scte35_pending[1],
+                --ctx->nb_scte35_pending * sizeof(ctx->scte35_pending[0]));
+    }
+    ctx->scte35_pending[ctx->nb_scte35_pending++] = cue;
+    return 0;
+}
+
 static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     MOQContext *ctx = s->priv_data;
@@ -1108,6 +1360,9 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
 
     if (!pkt->size)
         return 0;
+
+    if (trk->is_scte35)
+        return moq_scte35_write_packet(s, pkt);
 
     if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE) {
         av_log(s, AV_LOG_ERROR, "Packets carry no timestamps\n");
@@ -1143,17 +1398,7 @@ static int moq_write_packet(AVFormatContext *s, AVPacket *pkt)
         size = pkt->size;
     }
 
-    /* One wall-clock offset for all tracks keeps them in sync. */
-    if (ctx->capture_offset == AV_NOPTS_VALUE) {
-        size_t prft_size;
-        const AVProducerReferenceTime *prft = (const AVProducerReferenceTime *)
-            av_packet_get_side_data(pkt, AV_PKT_DATA_PRFT, &prft_size);
-        int64_t wallclock = ctx->start_wallclock;
-
-        if (prft && prft_size == sizeof(*prft) && prft->wallclock > 0)
-            wallclock = prft->wallclock;
-        ctx->capture_offset = wallclock - pkt->pts;
-    }
+    moq_set_capture_offset(s, pkt, pkt->pts);
 
     /* Video groups follow GOPs; audio groups span audio_fragment_frames. */
     starts_group = key;
@@ -1206,6 +1451,8 @@ static int moq_write_trailer(AVFormatContext *s)
     for (int i = 0; i < ctx->nb_tracks; i++) {
         MOQTrack *trk = &ctx->tracks[i];
 
+        if (trk->is_scte35)
+            continue; /* ends with the video track it depends on */
         if (!trk->media) {
             av_log(s, AV_LOG_ERROR,
                    "Stream %d was never published: it produced no decoder "
@@ -1316,6 +1563,10 @@ static av_cold void moq_deinit(AVFormatContext *s)
 
     av_freep(&ctx->ns_buf);
     ctx->ns_count = 0;
+
+    for (int i = 0; i < ctx->nb_scte35_pending; i++)
+        av_freep(&ctx->scte35_pending[i].section);
+    ctx->nb_scte35_pending = 0;
 }
 
 #define OFFSET(x) offsetof(MOQContext, x)
@@ -1324,6 +1575,7 @@ static const AVOption options[] = {
     { "moq_namespace", "Namespace to announce in MOQT's serialized name form: fields joined by '-', bytes other than a-z, A-Z, 0-9 and _ as .xx (e.g. demo-live, example.2enet-live)", OFFSET(namespace_str), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
     { "moq_video_track", "Catalog name of the video track, when there is one video stream; several need -metadata:s:v:N moq_track=NAME", OFFSET(video_track_name), AV_OPT_TYPE_STRING, { .str = "video" }, 0, 0, ENC },
     { "moq_audio_track", "Catalog name of the audio track, when there is one audio stream; several need -metadata:s:a:N moq_track=NAME", OFFSET(audio_track_name), AV_OPT_TYPE_STRING, { .str = "audio" }, 0, 0, ENC },
+    { "moq_scte35_track", "Catalog name of the SCTE-35 event timeline track, published for an scte_35 data stream (e.g. -map 0:d -c:d copy -copyts)", OFFSET(scte35_track_name), AV_OPT_TYPE_STRING, { .str = "scte35" }, 0, 0, ENC },
     { "moq_ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
     { "moq_insecure", "Skip relay certificate verification (testing only)", OFFSET(insecure), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, ENC },
     { "moq_drain_timeout", "How long the trailer waits for queued media to be sent", OFFSET(drain_timeout), AV_OPT_TYPE_DURATION, { .i64 = MOQ_DRAIN_TIMEOUT_US }, 1, INT64_MAX, ENC },

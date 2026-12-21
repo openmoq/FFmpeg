@@ -7385,7 +7385,9 @@ fi
 enabled libmodplug        && require_pkg_config libmodplug libmodplug libmodplug/modplug.h ModPlug_Load
 enabled libmoq            && { require_pkg_config libmoq "libmoq-service >= 0.1.0" moq/media_sender.h moq_media_sender_cfg_init_live_sized &&
                                { check_struct moq/media_sender.h moq_media_track_cfg_t has_label ||
-                                 die "ERROR: libmoq is too old: moq_media_track_cfg_t has no has_label field"; } }
+                                 die "ERROR: libmoq is too old: moq_media_track_cfg_t has no has_label field"; } &&
+                               { check_struct moq/media_sender.h moq_media_event_track_cfg_t event_type ||
+                                 die "ERROR: libmoq is too old: it has no event timeline tracks (moq_media_event_track_cfg_t)"; } }
 enabled libmp3lame        && { check_pkg_config libmp3lame "lame >= 3.98.3" lame/lame.h lame_set_VBR_quality ||
                                require "libmp3lame >= 3.98.3" lame/lame.h lame_set_VBR_quality -lmp3lame $libm_extralibs; }
 enabled libmpeghdec       && require_pkg_config libmpeghdec "mpeghdec >= 3.0.0" mpeghdec/mpeghdecoder.h mpeghdecoder_init

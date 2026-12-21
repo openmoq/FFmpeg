@@ -3258,6 +3258,10 @@ one stream of that type. Default values are @samp{video} and @samp{audio}.
 When there are several streams of a type, name each one with the
 @samp{moq_track} stream metadata instead.
 
+@item moq_scte35_track @var{string}
+Set the catalog track name of the SCTE-35 event timeline. Default value is
+@samp{scte35}.
+
 @item moq_audio_fragment_frames @var{integer}
 Set the number of audio frames per MOQ group. @samp{auto} or @code{0} groups
 about one second of audio. Default value is @samp{auto}.
@@ -3341,6 +3345,14 @@ wall-clock time at which the chunk was written otherwise.
 @option{start_time_realtime} does not change it. The box is not written when
 the @code{bitexact} flag is set.
 
+@subsection SCTE-35
+An SCTE-35 data stream, such as the SCTE-35 PID of an MPEG-TS input, is
+published as an event timeline track with the event type
+@samp{urn:scte:scte35:2022:bin}, which depends on the first video track.
+Each @samp{splice_info_section} is sent unchanged, base64-encoded, with its
+splice point in milliseconds on the video track's timeline. The splice point
+is a PTS on the source's clock, so use @option{-copyts}.
+
 @subsection Live capture
 Streams are interleaved by timestamp only until the first packet of each
 stream has arrived. After that, each packet is sent as soon as it is written,
@@ -3383,6 +3395,16 @@ ffmpeg -re -i INPUT -map 0:v -map 0:v -map 0:a \
        -metadata:s:v:0 moq_track=hd -metadata:s:v:1 moq_track=sd \
        -metadata:s:v:0 moq_alt_group=1 -metadata:s:v:1 moq_alt_group=1 \
        -f moq -moq_packaging cmaf -moq_namespace demo-live \
+       moqt://relay.example.com:4433
+@end example
+
+@item
+Use @command{ffmpeg} to publish an MPEG-TS feed with its SCTE-35 cues, without
+re-encoding. The TS does not declare bitrates, so @option{-b:v} and
+@option{-b:a} give the catalog its values:
+@example
+ffmpeg -re -copyts -i INPUT.ts -map 0:v -map 0:a -map 0:d -c copy \
+       -b:v 2500k -b:a 128k -f moq -moq_namespace demo-live \
        moqt://relay.example.com:4433
 @end example
 @end itemize
