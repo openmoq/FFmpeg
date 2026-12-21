@@ -3288,6 +3288,11 @@ Offer every draft supported by libmoq, newest first, and let the relay choose.
 Offer only that draft. The connection fails if the relay does not support it.
 @end table
 
+@item moq_msf @var{revision}
+Set the MSF revision of the catalog, e.g. @samp{1} or @samp{2}. It must be
+one libmoq supports. @samp{auto} selects the newest of them. Default value is
+@samp{auto}.
+
 @item ca_file @var{path}
 Set the CA bundle used to verify the relay certificate.
 
