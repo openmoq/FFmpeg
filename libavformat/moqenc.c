@@ -59,6 +59,9 @@
 
 #define MOQ_NAL_RECORD_VERSION 0x01
 
+/* AV1CodecConfigurationRecord marker bit */
+#define MOQ_AV1C_MARKER 0x80
+
 /* The "40" in "mp4a.40.2". */
 #define MOQ_AAC_OTI 0x40
 
@@ -102,6 +105,23 @@ static moq_codec_source_format_t moq_probe_avc(const uint8_t *extradata,
     return MOQ_CODEC_SOURCE_AVC_ANNEXB;
 }
 
+static moq_codec_source_format_t moq_probe_hevc(const uint8_t *extradata,
+                                                int *is_annexb)
+{
+    if (extradata[0] == MOQ_NAL_RECORD_VERSION)
+        return MOQ_CODEC_SOURCE_HEVC_HVCC;
+
+    *is_annexb = 1;
+    return MOQ_CODEC_SOURCE_HEVC_ANNEXB;
+}
+
+static moq_codec_source_format_t moq_probe_av1(const uint8_t *extradata,
+                                               int *is_annexb)
+{
+    return extradata[0] & MOQ_AV1C_MARKER ? MOQ_CODEC_SOURCE_AV1_AV1C
+                                          : MOQ_CODEC_SOURCE_AV1_OBU;
+}
+
 typedef struct MOQCodecDesc {
     enum AVCodecID codec_id;
 
@@ -128,6 +148,20 @@ static const MOQCodecDesc moq_codecs[] = {
         .config_format = MOQ_CODEC_CONFIG_AVCC,
         .codec_prefix  = "avc1",
         .sample_entry  = MKTAG('a', 'v', 'c', '1'),
+    },
+    {
+        .codec_id      = AV_CODEC_ID_HEVC,
+        .probe         = moq_probe_hevc,
+        .config_format = MOQ_CODEC_CONFIG_HVCC,
+        .codec_prefix  = "hvc1",
+        .sample_entry  = MKTAG('h', 'v', 'c', '1'),
+    },
+    {
+        .codec_id      = AV_CODEC_ID_AV1,
+        .probe         = moq_probe_av1,
+        .config_format = MOQ_CODEC_CONFIG_AV1C,
+        .codec_prefix  = "av01",
+        .sample_entry  = MKTAG('a', 'v', '0', '1'),
     },
     {
         .codec_id      = AV_CODEC_ID_AAC,
