@@ -255,7 +255,7 @@ period of life. See @url{https://jpegxl.info/} for more information, and see
 FFmpeg can make use of the libmoq5 library to publish live media to a
 MOQ relay. See @url{https://github.com/openmoq/moq5} for the library source.
 
-Build and install libmoq5, then pass @code{--enable-libmoq} to configure to
+Build and install libmoq5, then pass @code{--enable-libmoq5} to configure to
 enable it. libmoq5 is under the Apache License 2.0, so @code{--enable-version3}
 is required as well. Configure finds the library through the
 @file{libmoq5-service.pc} pkg-config file and needs version 0.2.0 or later.

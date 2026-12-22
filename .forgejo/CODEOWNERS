@@ -162,6 +162,7 @@ libavformat/mccdec.* @programmerjake
 libavformat/mccenc.* @programmerjake
 libavformat/mlv.* @pross
 libavformat/mm.* @pross
+libavformat/moqenc.c @sferreiro @ghbogarin @JoaquinBCh
 libavformat/mov.* @bcoudurier
 libavformat/msp.* @pross
 libavformat/mv.* @pross
