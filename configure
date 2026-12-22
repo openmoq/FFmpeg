@@ -251,6 +251,7 @@ External library support:
   --enable-liblcevc-dec    enable LCEVC decoding via liblcevc-dec [no]
   --enable-liblensfun      enable lensfun lens correction [no]
   --enable-libmodplug      enable ModPlug via libmodplug [no]
+  --enable-libmoq5         enable MOQ output via libmoq5 [no]
   --enable-libmp3lame      enable MP3 encoding via libmp3lame [no]
   --enable-libmpeghdec     enable MPEG-H 3DA decoding via libmpeghdec [no]
   --enable-liboapv         enable APV encoding via liboapv [no]
@@ -2042,6 +2043,7 @@ EXTERNAL_LIBRARY_VERSION3_LIST="
     libaribb24
     libastcenc
     liblensfun
+    libmoq5
     libopencore_amrnb
     libopencore_amrwb
     libvo_amrwbenc
@@ -3968,6 +3970,8 @@ mcc_muxer_select="smpte_436m"
 mcc_muxer_suggest="eia608_to_smpte436m_bsf"
 mlp_demuxer_select="mlp_parser"
 mmf_muxer_select="riffenc"
+moq_muxer_deps="libmoq5"
+moq_muxer_select="aac_adtstoasc_bsf extract_extradata_bsf mp4_muxer"
 mov_demuxer_select="iso_media riffdec"
 mov_demuxer_suggest="iamfdec zlib"
 mov_muxer_select="cbs_apv_lavf cbs_av1_lavf dvprofile iso_media iso_writer riffenc rtpenc_chain vp9_superframe_bsf aac_adtstoasc_bsf ac3_parser"
@@ -7379,6 +7383,7 @@ if enabled libmfx; then
 fi
 
 enabled libmodplug        && require_pkg_config libmodplug libmodplug libmodplug/modplug.h ModPlug_Load
+enabled libmoq5           && require_pkg_config libmoq5 "libmoq5-service >= 0.2.0" moq/media_sender.h moq_media_sender_cfg_init_live_sized
 enabled libmp3lame        && { check_pkg_config libmp3lame "lame >= 3.98.3" lame/lame.h lame_set_VBR_quality ||
                                require "libmp3lame >= 3.98.3" lame/lame.h lame_set_VBR_quality -lmp3lame $libm_extralibs; }
 enabled libmpeghdec       && require_pkg_config libmpeghdec "mpeghdec >= 3.0.0" mpeghdec/mpeghdecoder.h mpeghdecoder_init

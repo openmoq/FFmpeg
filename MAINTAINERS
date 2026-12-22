@@ -457,6 +457,7 @@ Muxers/Demuxers:
   metadata*                             Aurelien Jacobs
   microdvd*                             Aurelien Jacobs
   mm.c                                  Peter Ross
+  moqenc.c                          [2] Santiago Ferreiro, Gaston Bogarin, Joaquin Bartaburu
   mov.c                                 Baptiste Coudurier
   movenc.c                              Baptiste Coudurier, Matthieu Bouron
   movenccenc.c                          Eran Kornblau
