@@ -864,9 +864,13 @@ static int moq_resolve_msf(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
     moq_msf_revision_t revs[8];
-    size_t nb_revs = moq_msf_revisions_supported(revs, FF_ARRAY_ELEMS(revs));
+    size_t nb_revs;
+    moq_result_t res = moq_msf_revisions_supported(revs, FF_ARRAY_ELEMS(revs), &nb_revs);
 
-    for (size_t i = 0; i < FFMIN(nb_revs, FF_ARRAY_ELEMS(revs)); i++) {
+    if (res != MOQ_OK)
+        return moq_err(s, res, "Could not list the MSF revisions");
+
+    for (size_t i = 0; i < nb_revs; i++) {
         const char *name = moq_msf_revision_name(revs[i]);
 
         if (!ctx->msf || atoi(name + strlen("MSF-")) == ctx->msf) {
