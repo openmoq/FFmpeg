@@ -3195,7 +3195,7 @@ This muxer accepts a single @samp{adpcm_yamaha} audio stream.
 MOQ muxer.
 
 This muxer publishes live audio and video to a MOQ relay using the libmoq5
-library. FFmpeg must be configured with @code{--enable-libmoq} and
+library. FFmpeg must be configured with @code{--enable-libmoq5} and
 @code{--enable-version3} to use it.
 
 Each input stream is published as one track. The tracks are listed in a MOQT

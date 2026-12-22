@@ -35,7 +35,7 @@ configure_args=(
     # libmoq is Apache-2.0, which only GPLv3 accepts.
     --enable-version3
     --enable-libx264
-    --enable-libmoq
+    --enable-libmoq5
     --enable-zlib
     --enable-libfreetype
     --enable-libharfbuzz
