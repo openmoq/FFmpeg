@@ -240,9 +240,10 @@ typedef struct MOQContext {
     char *audio_track_name;
     char *scte35_track_name;
     char *ca_file;
-    int insecure;
+    int tls_verify;
     int packaging;
     int draft;
+    int msf;
     int audio_fragment_frames;
     int audio_priority;
     int video_priority;
@@ -251,6 +252,7 @@ typedef struct MOQContext {
     int end_on_exit;
 
     moq_version_t version;
+    moq_msf_revision_t catalog_revision;
 
     char *ns_buf;
     moq_bytes_t ns_parts[MOQ_NS_PARTS_MAX];
@@ -650,7 +652,7 @@ static int moq_scte35_send(AVFormatContext *s, const MOQScte35Cue *cue)
     if (moq_is_cmaf(ctx)) {
         AVRational tb = parent->cmaf_mux->streams[0]->time_base;
 
-        /* round to the fragmenter's timescale, so "m" matches a frame */
+        /* round to the fragmenter's timescale, so "M" matches a frame */
         m_us = av_rescale_q(av_rescale_q(cue->splice, AV_TIME_BASE_Q, tb), tb,
                             AV_TIME_BASE_Q);
     }
@@ -659,7 +661,7 @@ static int moq_scte35_send(AVFormatContext *s, const MOQScte35Cue *cue)
     if (!b64)
         return AVERROR(ENOMEM);
     av_base64_encode(b64, AV_BASE64_SIZE(cue->size), cue->section, cue->size);
-    record = av_asprintf("[{\"m\":%" PRId64 ",\"data\":"
+    record = av_asprintf("[{\"M\":%" PRId64 ",\"data\":"
                          "{\"scte35_payload\":\"%s\"}}]",
                          FFMAX(m_us, 0) / 1000, b64);
     av_free(b64);
@@ -953,6 +955,30 @@ static int moq_query_codec(enum AVCodecID id, int std_compliance)
     return moq_find_codec(id) != NULL || id == AV_CODEC_ID_SCTE_35;
 }
 
+static int moq_resolve_msf(AVFormatContext *s)
+{
+    MOQContext *ctx = s->priv_data;
+    moq_msf_revision_t revs[8];
+    size_t nb_revs;
+    moq_result_t res = moq_msf_revisions_supported(revs, FF_ARRAY_ELEMS(revs), &nb_revs);
+
+    if (res != MOQ_OK)
+        return moq_err(s, res, "Could not list the MSF revisions");
+
+    for (size_t i = 0; i < nb_revs; i++) {
+        const char *name = moq_msf_revision_name(revs[i]);
+
+        if (!ctx->msf || atoi(name + strlen("MSF-")) == ctx->msf) {
+            ctx->catalog_revision = revs[i];
+            return 0;
+        }
+    }
+
+    av_log(s, AV_LOG_ERROR, "MSF revision %d is not supported by libmoq\n",
+           ctx->msf);
+    return AVERROR(EINVAL);
+}
+
 static av_cold int moq_init(AVFormatContext *s)
 {
     MOQContext *ctx = s->priv_data;
@@ -972,6 +998,9 @@ static av_cold int moq_init(AVFormatContext *s)
                                 "audio stream\n");
         return AVERROR(EINVAL);
     }
+
+    if (moq_resolve_msf(s) < 0)
+        return AVERROR(EINVAL);
 
     int nb_video = 0, nb_audio = 0;
 
@@ -1007,6 +1036,10 @@ static av_cold int moq_init(AVFormatContext *s)
     } else if (ctx->scte35_parent < 0) {
         av_log(s, AV_LOG_ERROR, "The SCTE-35 stream needs a video stream: "
                "its event timeline depends on the first one\n");
+        return AVERROR(EINVAL);
+    } else if (ctx->catalog_revision < MOQ_MSF_REVISION_02) {
+        av_log(s, AV_LOG_ERROR, "The SCTE-35 stream needs an MSF-02 or later "
+               "catalog; use -moq_msf auto\n");
         return AVERROR(EINVAL);
     }
 
@@ -1062,6 +1095,13 @@ static av_cold int moq_init(AVFormatContext *s)
                 fr = s->streams[i]->r_frame_rate;
             if (fr.num > 0 && fr.den > 0)
                 trk->frame_rate = fr;
+            else if (ctx->catalog_revision >= MOQ_MSF_REVISION_02 &&
+                     !moq_is_cmaf(ctx)) {
+                av_log(s, AV_LOG_ERROR, "Stream %d has no frame rate, which "
+                       "an MSF-02 and later LOC video track requires; set one "
+                       "with -r or use -moq_msf 01\n", i);
+                return AVERROR(EINVAL);
+            }
         }
 
         avpriv_set_pts_info(s->streams[i], 64, 1, MOQ_TIMESCALE);
@@ -1085,7 +1125,7 @@ static av_cold int moq_init(AVFormatContext *s)
     moq_endpoint_cfg_t ecfg;
     moq_endpoint_cfg_init(&ecfg);
     ecfg.url                  = moq_bytes_cstr(s->url);
-    ecfg.insecure_skip_verify = ctx->insecure;
+    ecfg.insecure_skip_verify = !ctx->tls_verify;
     if (ctx->ca_file)
         ecfg.ca_file = moq_bytes_cstr(ctx->ca_file);
 
@@ -1108,6 +1148,7 @@ static av_cold int moq_init(AVFormatContext *s)
     scfg.namespace_.count    = ctx->ns_count;
     scfg.publish_tracks      = 1;
     scfg.drop_without_demand = 1;
+    scfg.catalog_revision    = ctx->catalog_revision;
     if (ctx->initial_group_id != MOQ_GROUP_ID_AUTO) {
         scfg.has_initial_group_id = true;
         if (ctx->initial_group_id == MOQ_GROUP_ID_WALLCLOCK)
@@ -1576,14 +1617,16 @@ static const AVOption options[] = {
     { "moq_video_track", "Catalog name of the video track, when there is one video stream; several need -metadata:s:v:N moq_track=NAME", OFFSET(video_track_name), AV_OPT_TYPE_STRING, { .str = "video" }, 0, 0, ENC },
     { "moq_audio_track", "Catalog name of the audio track, when there is one audio stream; several need -metadata:s:a:N moq_track=NAME", OFFSET(audio_track_name), AV_OPT_TYPE_STRING, { .str = "audio" }, 0, 0, ENC },
     { "moq_scte35_track", "Catalog name of the SCTE-35 event timeline track, published for an scte_35 data stream (e.g. -map 0:d -c:d copy -copyts)", OFFSET(scte35_track_name), AV_OPT_TYPE_STRING, { .str = "scte35" }, 0, 0, ENC },
-    { "moq_ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
-    { "moq_insecure", "Skip relay certificate verification (testing only)", OFFSET(insecure), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, ENC },
+    { "ca_file", "CA bundle used to verify the relay certificate", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, ENC },
+    { "tls_verify", "Verify the relay certificate", OFFSET(tls_verify), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, ENC },
     { "moq_drain_timeout", "How long the trailer waits for queued media to be sent", OFFSET(drain_timeout), AV_OPT_TYPE_DURATION, { .i64 = MOQ_DRAIN_TIMEOUT_US }, 1, INT64_MAX, ENC },
     { "moq_draft", "MOQT draft to negotiate", OFFSET(draft), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 22, ENC, .unit = "draft" },
         { "auto", "offer every supported draft, newest first, and let the relay choose", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "draft" },
         { "16", "draft-16 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 16 }, 0, 0, ENC, .unit = "draft" },
         { "18", "draft-18 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 18 }, 0, 0, ENC, .unit = "draft" },
         { "22", "draft-22 only; a relay without it fails to connect", 0, AV_OPT_TYPE_CONST, { .i64 = 22 }, 0, 0, ENC, .unit = "draft" },
+    { "moq_msf", "MSF revision of the published catalog, e.g. 1 or 2; it must be one libmoq supports", OFFSET(msf), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, ENC, .unit = "msf" },
+        { "auto", "the newest revision libmoq supports", 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, ENC, .unit = "msf" },
     { "moq_packaging", "How media is packaged inside MOQ objects", OFFSET(packaging), AV_OPT_TYPE_INT, { .i64 = MOQ_PKG_LOC }, MOQ_PKG_LOC, MOQ_PKG_CMAF, ENC, .unit = "packaging" },
         { "loc", "Low Overhead Container: the access unit, LOC properties derived from timing", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_LOC }, 0, 0, ENC, .unit = "packaging" },
         { "cmaf", "CMAF chunks: one moof+mdat fragment per object", 0, AV_OPT_TYPE_CONST, { .i64 = MOQ_PKG_CMAF }, 0, 0, ENC, .unit = "packaging" },

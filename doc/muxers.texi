@@ -1463,6 +1463,20 @@ filter to limit the muxed packet size, because this format does not support
 muxing packets larger than 65535 bytes (3640 samples). For newer ffmpeg
 versions audio is automatically packetized to 36000 byte (2000 sample) packets.
 
+@section dsf
+DSD Stream File (DSF) muxer.
+
+It accepts a single @code{dsd_lsbf_planar} or @code{dsd_msbf_planar} audio
+stream, in packets of 4096 bytes per channel. Only the last packet may be
+shorter. The output must be seekable. Side surround channels are written as the
+back channels that DSF defines, in the same order.
+
+When converting from another DSD format, the decoder must be asked for DSD
+output:
+@example
+ffmpeg -request_sample_fmt dsd -i input.dff output.dsf
+@end example
+
 @section dv
 DV (Digital Video) muxer.
 
@@ -3180,8 +3194,8 @@ This muxer accepts a single @samp{adpcm_yamaha} audio stream.
 @section moq
 MOQ muxer.
 
-This muxer publishes live audio and video to a MOQ relay using the libmoq
-library. FFmpeg must be configured with @code{--enable-libmoq} and
+This muxer publishes live audio and video to a MOQ relay using the libmoq5
+library. FFmpeg must be configured with @code{--enable-libmoq5} and
 @code{--enable-version3} to use it.
 
 Each input stream is published as one track. The tracks are listed in a MOQT
@@ -3208,7 +3222,7 @@ the stream bitrate.
 
 The output URL selects the relay and the transport: use
 @samp{moqt://host:port} for raw QUIC, or @samp{https://host:port/path} for
-WebTransport. The URL path is sent to the relay only over WebTransport.
+WebTransport.
 
 @subsection Options
 
@@ -3278,17 +3292,43 @@ Offer every draft supported by libmoq, newest first, and let the relay choose.
 Offer only that draft. The connection fails if the relay does not support it.
 @end table
 
-@item moq_ca_file @var{path}
+@item moq_msf @var{revision}
+Set the MSF revision of the catalog, e.g. @samp{1} or @samp{2}. It must be
+one libmoq supports. @samp{auto} selects the newest of them. Default value is
+@samp{auto}.
+
+@item ca_file @var{path}
 Set the CA bundle used to verify the relay certificate.
 
-@item moq_insecure @var{boolean}
-Skip verification of the relay certificate. Only enable this for local testing
-with a self-signed certificate. By default this option is set to
-@code{false}.
+@item tls_verify @var{boolean}
+Verify the relay certificate. Only disable this for local testing with a
+self-signed certificate. By default this option is set to @code{true}.
 
 @item moq_drain_timeout @var{duration}
 Set how long to wait at the end for queued media to be sent. If the media is
 not sent in time, the output fails with an error. Default value is 5 seconds.
+
+@item moq_end_on_exit @var{boolean}
+End every track and the broadcast when the muxer closes, so subscribers see
+the stream end. Disable it when the publisher will be restarted under the same
+namespace: the relay keeps an ended track's end in its cache, and a restarted
+run's objects then conflict with it. With this option disabled the connection
+is closed without END_OF_TRACK or PUBLISH_DONE. By default this option is set
+to @code{true}.
+
+@item moq_initial_group_id @var{integer}
+Set the group ID of the first group of every track. A publisher restarted
+under the same namespace must start above the groups it already sent, so
+restarting needs this option as well as @option{moq_end_on_exit} disabled.
+It takes a group ID or one of these values:
+@table @samp
+@item auto
+Use libmoq5's default: 0 on draft-16 and draft-18, and the wall clock on
+draft-22. This is the default.
+@item wallclock
+Use the time the muxer starts, in milliseconds since the Unix epoch, so each
+run starts above the previous one.
+@end table
 
 @item moq_audio_priority @var{integer}
 @itemx moq_video_priority @var{integer}
@@ -3351,7 +3391,8 @@ published as an event timeline track with the event type
 @samp{urn:scte:scte35:2022:bin}, which depends on the first video track.
 Each @samp{splice_info_section} is sent unchanged, base64-encoded, with its
 splice point in milliseconds on the video track's timeline. The splice point
-is a PTS on the source's clock, so use @option{-copyts}.
+is a PTS on the source's clock, so use @option{-copyts}. It needs an MSF-02 or
+later catalog (see @option{moq_msf}).
 
 @subsection Live capture
 Streams are interleaved by timestamp only until the first packet of each
